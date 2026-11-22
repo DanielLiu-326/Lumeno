@@ -6,6 +6,7 @@ pub mod decoder;
 pub mod download;
 pub(crate) mod evaluator;
 pub mod filters;
+pub(crate) mod heif_hdr;
 pub mod helpers;
 pub mod media;
 pub mod types;

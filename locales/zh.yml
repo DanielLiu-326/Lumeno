@@ -93,7 +93,7 @@ error:
   rate_limited: "请求过于频繁，请稍后再试"
   no_album_access: "无权访问该相册"
   not_previewable_image: "请求的文件不是可预览图片"
-  hdr_encoder_unavailable: "HDR 导出需要 libheif 提供的 heif-enc 命令"
+  hdr_encoder_unavailable: "HDR 导出需要带 AV1 编码器的 libheif"
   unsupported_output_profile: "不支持的输出色彩空间/曲线组合"
   hdr_requires_grade_avif: "HDR 导出需要使用 AVIF 和 Lumeno 调色路径"
   grade_not_open: "请先打开一张照片再调色"

@@ -50,7 +50,7 @@ Lumeno 是一个自托管的个人照片与文件库。后端使用 Rust/Axum，
 | 导入时去重 | 部分：已有完全/近似重复检测和推荐保留项，但导入不会自动跳过重复。 |
 | 回收站 | 未做；当前删除仍是永久删除。设计见 [docs/recycle-bin.md](docs/recycle-bin.md)。 |
 | 离线模式 | 未做。 |
-| HDR 输出 | 通过 `heif-enc` 输出 Rec.2020 PQ/HLG AVIF；色彩空间/曲线在 Export 节点设置，格式/质量/尺寸在导出对话框选择；仅 Lumeno 调色。 |
+| HDR 输出 | 通过进程内 libheif AV1 编码器输出 10-bit Rec.2020 PQ/HLG AVIF；色彩空间/曲线在 Export 节点设置，格式/质量/尺寸在导出对话框选择；仅 Lumeno 调色。 |
 | 原生手机 App | 未做；手机壳是响应式 Web/PWA 界面。 |
 | Windows | 不支持；`rsraw-sys` 不支持 MSVC。 |
 
@@ -92,11 +92,12 @@ Lumeno 是一个自托管的个人照片与文件库。后端使用 Rust/Axum，
 | `darktable-cli` | RAW 缩略图、预览与导出 | 可选 |
 | `exiftool` | RAW/视频拍摄信息 | 可选 |
 | `ffmpeg`、`ffprobe` | 视频封面、转码、源编码探测 | 可选 |
-| `heif-enc` | HDR AVIF 导出 | 可选 |
 
 ## 快速开始
 
-前置条件：Rust nightly、Node.js 20+、C/C++ 工具链、`pkg-config`、`libheif >= 1.17` 和 `libclang`。
+前置条件：Rust nightly、Node.js 20+、C/C++ 工具链、`pkg-config`、带 AV1 编码器的 `libheif >= 1.17`（HDR 需要）和 `libclang`。
+
+仓库默认的 x86_64 基线是 `x86-64-v3`（AVX2/FMA）。机器专属优化放在本地环境变量中，不写进仓库配置。
 
 ```bash
 rustup toolchain install nightly
@@ -119,7 +120,7 @@ cargo +nightly run
 
 ### Docker
 
-仓库包含多阶段 `Dockerfile`，基于 Ubuntu 24.04，使用发行版 libheif、`heif-enc`、AV1 编码器插件，并包含 ffmpeg 和 ExifTool。前端与 Rust 二进制在构建阶段生成，最终镜像只保留运行时依赖。镜像不包含 AI 模型权重。
+仓库包含多阶段 `Dockerfile`，基于 Ubuntu 24.04，使用发行版 libheif、AV1 编码器插件，并包含 ffmpeg 和 ExifTool。前端与 Rust 二进制在构建阶段生成，最终镜像只保留运行时依赖。镜像不包含 AI 模型权重。
 
 ```bash
 docker build --platform linux/amd64 -t lumeno:local .
@@ -133,7 +134,7 @@ docker run -d --name lumeno -p 3000:3000 \
 需要 `darktable-cli` 时增加 `--build-arg INSTALL_DARKTABLE=true`。验证 HDR：
 
 ```bash
-docker run --rm lumeno:local heif-enc --list-encoders
+docker run --rm lumeno:local sh -c 'ldconfig -p | grep libheif'
 ```
 
 ## 安装
@@ -144,7 +145,7 @@ docker run --rm lumeno:local heif-enc --list-encoders
 - Node.js 20+ 与 npm。
 - C/C++ 工具链（`cc`、`c++`）。LibRaw 在构建时由 `cc` 编译。
 - `pkg-config`，`libheif-sys` 用它探测系统库。
-- `libheif` 开发包，版本 **>= 1.17**。`Cargo.toml` 启用了 `libheif-rs/v1_17`，没有启用 `embedded-libheif`，所以必须使用系统库。
+- `libheif` 开发包，版本 **>= 1.17**。`Cargo.toml` 启用了 `libheif-rs/v1_17`，没有启用 `embedded-libheif`，所以必须使用系统库。HDR AVIF 还需要 AOM 等 AV1 编码器插件。
 - `libclang`，`rsraw-sys` 的 `bindgen` 需要；找不到时设置 `LIBCLANG_PATH`。
 
 **macOS**

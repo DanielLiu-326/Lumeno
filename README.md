@@ -50,7 +50,7 @@ The same library has a desktop shell and a mobile web shell, backed by the same 
 | Duplicate prevention on import | Partial: exact/near duplicate detection and a recommended keeper exist; import still does not skip duplicates automatically. |
 | Recycle bin | Not yet; deletion is currently permanent. Design is in [docs/recycle-bin.md](docs/recycle-bin.md). |
 | Offline mode | Not yet. |
-| HDR output | Rec.2020 PQ/HLG AVIF via `heif-enc`; set color space/transfer on the Export node; format/quality/size in the export dialog; Lumeno grade only. |
+| HDR output | 10-bit Rec.2020 PQ/HLG AVIF via the in-process libheif AV1 encoder; set color space/transfer on the Export node; format/quality/size in the export dialog; Lumeno grade only. |
 | Native mobile app | Not yet; the mobile shell is a responsive web/PWA surface. |
 | Windows | Not supported; LibRaw through `rsraw-sys` does not support MSVC. |
 
@@ -92,11 +92,12 @@ Optional external tools:
 | `darktable-cli` | RAW thumbnails, previews, and exports | Optional |
 | `exiftool` | RAW/video capture details | Optional |
 | `ffmpeg`, `ffprobe` | Video covers, transcoding, source probing | Optional |
-| `heif-enc` | HDR AVIF export | Optional |
 
 ## Quick start
 
-Requirements: Rust nightly, Node.js 20+, a C/C++ toolchain, `pkg-config`, `libheif >= 1.17`, and `libclang`.
+Requirements: Rust nightly, Node.js 20+, a C/C++ toolchain, `pkg-config`, `libheif >= 1.17` with an AV1 encoder for HDR, and `libclang`.
+
+The tracked x86_64 baseline is `x86-64-v3` (AVX2/FMA). Machine-specific tuning belongs in local environment flags, not in the repository configuration.
 
 ```bash
 rustup toolchain install nightly
@@ -119,7 +120,7 @@ The process reads `./dist/data` and `./dist/resources` relative to the working d
 
 ### Docker
 
-The repository includes a multi-stage `Dockerfile` with Ubuntu 24.04, packaged libheif/`heif-enc`, the AV1 encoder plugin, ffmpeg and ExifTool. It builds the frontend and Rust binary in build stages and keeps only the runtime dependencies in the final image. AI model weights are not bundled.
+The repository includes a multi-stage `Dockerfile` with Ubuntu 24.04, packaged libheif, the AV1 encoder plugin, ffmpeg and ExifTool. It builds the frontend and Rust binary in build stages and keeps only the runtime dependencies in the final image. AI model weights are not bundled.
 
 ```bash
 docker build --platform linux/amd64 -t lumeno:local .
@@ -133,7 +134,7 @@ docker run -d --name lumeno -p 3000:3000 \
 Add `--build-arg INSTALL_DARKTABLE=true` if you need `darktable-cli`. Verify HDR support with:
 
 ```bash
-docker run --rm lumeno:local heif-enc --list-encoders
+docker run --rm lumeno:local sh -c 'ldconfig -p | grep libheif'
 ```
 
 ## Installation
@@ -144,7 +145,7 @@ docker run --rm lumeno:local heif-enc --list-encoders
 - Node.js 20+ and npm.
 - A C/C++ toolchain (`cc`, `c++`). LibRaw is compiled by `cc` at build time.
 - `pkg-config` for `libheif-sys`.
-- `libheif` development headers, version **>= 1.17**. The crate enables `libheif-rs/v1_17` and does not use `embedded-libheif`, so a system library is required.
+- `libheif` development headers, version **>= 1.17**. The crate enables `libheif-rs/v1_17` and does not use `embedded-libheif`, so a system library is required. HDR AVIF also needs an AV1 encoder plugin such as AOM.
 - `libclang` for `rsraw-sys`/`bindgen`. Set `LIBCLANG_PATH` if it is not found automatically.
 
 **macOS**

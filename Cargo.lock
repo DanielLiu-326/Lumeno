@@ -3923,6 +3923,7 @@ dependencies = [
  "image",
  "kamadak-exif",
  "libheif-rs",
+ "libheif-sys",
  "mime_guess",
  "multer",
  "percent-encoding",

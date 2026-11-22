@@ -33,7 +33,7 @@ use crate::backend::i18n::{RequestLocale, tr, trf};
 use crate::backend::tasks::{
     Task, TaskBase, TaskStatus, format_subtask, task_file_name, wait_while_paused,
 };
-use crate::grade::{HdrTransfer, OutputProfile};
+use crate::grade::OutputProfile;
 
 use super::decoder::{
     DecodeOptions, DecoderCreateOptions, apply_max_edge, create_decoder, darktable_export,
@@ -353,122 +353,7 @@ fn encode_thumbnail(
     Ok(())
 }
 
-/// Encode a display-referred Rec.2020 RGB buffer as 10-bit HDR AVIF.
-///
-/// The buffer is the output of tone mapping: 1.0 is the HDR reference white
-/// (203 nits, matching darktable's output profile), and values above 1.0 carry
-/// highlight headroom. The 16-bit PNG is only an interchange buffer; no 8-bit
-/// quantization occurs.
-/// Whether the libheif frontend is available for HDR AVIF encoding.
-pub(crate) fn heif_enc_available() -> bool {
-    std::process::Command::new("heif-enc")
-        .arg("--version")
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        .status()
-        .is_ok_and(|status| status.success())
-}
-
-pub(crate) fn encode_avif_hdr(
-    width: u32,
-    height: u32,
-    rgb: &[f32],
-    transfer: HdrTransfer,
-    reference_white_nits: f32,
-    quality: u8,
-) -> Result<Vec<u8>, String> {
-    let expected = width as usize * height as usize * 3;
-    if width == 0 || height == 0 || rgb.len() != expected {
-        return Err("invalid HDR image dimensions".to_string());
-    }
-    let mut image = image::ImageBuffer::<image::Rgb<u16>, Vec<u16>>::new(width, height);
-    for (dst, src) in image.pixels_mut().zip(rgb.chunks_exact(3)) {
-        let mut pixel = [0u16; 3];
-        for c in 0..3 {
-            let encoded = match transfer {
-                HdrTransfer::Pq => display_to_pq(src[c], reference_white_nits),
-                HdrTransfer::Hlg => display_to_hlg(src[c], reference_white_nits),
-            };
-            pixel[c] = (encoded.clamp(0.0, 1.0) * 65535.0).round() as u16;
-        }
-        *dst = image::Rgb(pixel);
-    }
-    let stem = format!("lumeno-hdr-{}", uuid::Uuid::new_v4());
-    let dir = std::env::temp_dir();
-    let input = dir.join(format!("{stem}.png"));
-    let output_path = dir.join(format!("{stem}.avif"));
-    image
-        .save_with_format(&input, image::ImageFormat::Png)
-        .map_err(|error| format!("HDR PNG encode failed: {error}"))?;
-    let transfer = match transfer {
-        HdrTransfer::Pq => "16",
-        HdrTransfer::Hlg => "18",
-    };
-    let result = std::process::Command::new("heif-enc")
-        .args([
-            "--avif",
-            "-q",
-            &quality.clamp(1, 100).to_string(),
-            "-b",
-            "10",
-            "--colour_primaries",
-            "9",
-            "--transfer_characteristic",
-            transfer,
-            "--matrix_coefficients",
-            "9",
-        ])
-        .arg(&input)
-        .arg("-o")
-        .arg(&output_path)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::piped())
-        .output();
-    let bytes = match result {
-        Ok(output) if output.status.success() => {
-            std::fs::read(&output_path).map_err(|error| format!("HDR AVIF read failed: {error}"))
-        }
-        Ok(output) => {
-            let detail = String::from_utf8_lossy(&output.stderr);
-            Err(format!(
-                "heif-enc failed to encode HDR AVIF: {}",
-                detail.trim()
-            ))
-        }
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
-            Err("heif-enc is not installed".to_string())
-        }
-        Err(error) => Err(format!("heif-enc failed to start: {error}")),
-    };
-    let _ = std::fs::remove_file(&input);
-    let _ = std::fs::remove_file(&output_path);
-    bytes
-}
-
-fn display_to_pq(value: f32, reference_white_nits: f32) -> f32 {
-    const M1: f32 = 2610.0 / 16384.0;
-    const M2: f32 = 2523.0 / 32.0;
-    const C1: f32 = 3424.0 / 4096.0;
-    const C2: f32 = 2413.0 / 128.0;
-    const C3: f32 = 2392.0 / 128.0;
-    let l = (value.max(0.0) * reference_white_nits / 10000.0).powf(M1);
-    ((C1 + C2 * l) / (1.0 + C3 * l)).powf(M2)
-}
-
-fn display_to_hlg(value: f32, reference_white_nits: f32) -> f32 {
-    const A: f32 = 0.17883277;
-    const B: f32 = 1.0 - 4.0 * A;
-    let c = 0.5 - A * (4.0 * A).ln();
-    let l = (value.max(0.0) * reference_white_nits / 1000.0).min(1.0);
-    if l <= 1.0 / 12.0 {
-        (3.0 * l).sqrt()
-    } else {
-        A * (12.0 * l - B).ln() + c
-    }
-}
-
+/// Encode an 8-bit SDR image as an AVIF using libheif.
 pub(crate) fn encode_avif(image: &image::DynamicImage, quality: u8) -> Result<Vec<u8>, String> {
     let rgb = image.to_rgb8();
     let (width, height) = rgb.dimensions();
@@ -2064,13 +1949,20 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "requires the heif-enc command from libheif"]
+    #[ignore = "requires a libheif AV1 encoder"]
     fn hdr_avif_encoder_smoke() {
         let rgb: Vec<f32> = (0..16 * 16 * 3)
             .map(|i| ((i % 3) as f32 + 1.0) / 8.0)
             .collect();
-        let bytes =
-            super::encode_avif_hdr(16, 16, &rgb, crate::grade::HdrTransfer::Pq, 203.0, 90).unwrap();
+        let bytes = crate::backend::album::heif_hdr::encode_avif_hdr(
+            16,
+            16,
+            &rgb,
+            crate::grade::HdrTransfer::Pq,
+            203.0,
+            90,
+        )
+        .unwrap();
         assert!(bytes.starts_with(b"\0\0\0"));
         let path = std::env::temp_dir().join("lumeno-hdr-smoke.avif");
         std::fs::write(&path, bytes).unwrap();

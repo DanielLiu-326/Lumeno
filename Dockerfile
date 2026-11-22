@@ -50,6 +50,7 @@ RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
 ENV PATH="/root/.cargo/bin:${PATH}"
 
 WORKDIR /src
+COPY .cargo .cargo
 COPY Cargo.toml Cargo.lock build.rs ./
 COPY src ./src
 COPY vendor ./vendor
@@ -72,7 +73,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     ffmpeg \
     libimage-exiftool-perl \
     libheif1 \
-    libheif-examples \
+    libheif-plugin-aomdec \
     libheif-plugin-aomenc \
     libvulkan1 \
     mesa-vulkan-drivers \

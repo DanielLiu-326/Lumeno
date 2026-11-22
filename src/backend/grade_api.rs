@@ -167,7 +167,7 @@ pub async fn api_grade_open(
         .is_some_and(|format| format.is_camera_raw());
     let preview_quality = cfg.settings_manager.original_preview_quality().await;
     let hdr_preview =
-        body.hdr_preview.unwrap_or(false) && crate::backend::album::media::heif_enc_available();
+        body.hdr_preview.unwrap_or(false) && crate::backend::album::heif_hdr::hdr_supported();
     let locale_code = ctx.locale.clone();
     let token_key = ctx.token.0.clone();
     let writable = grade_writable(
@@ -981,7 +981,7 @@ pub async fn render_grade_export(
                 &crate::grade::bake_view_frame(&rendered.frame),
                 max_width,
             );
-            return crate::backend::album::media::encode_avif_hdr(
+            return crate::backend::album::heif_hdr::encode_avif_hdr(
                 output_frame.width,
                 output_frame.height,
                 output_frame.rgb(),
@@ -1135,7 +1135,7 @@ fn preview_image(
 ) -> Option<(Vec<u8>, &'static str)> {
     if profile.is_hdr() {
         let transfer = profile.hdr_transfer()?;
-        let bytes = crate::backend::album::media::encode_avif_hdr(
+        let bytes = crate::backend::album::heif_hdr::encode_avif_hdr(
             frame.width,
             frame.height,
             frame.rgb(),

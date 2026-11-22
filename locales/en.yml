@@ -93,7 +93,7 @@ error:
   rate_limited: "Too many attempts, please try again later"
   no_album_access: "No access to this album"
   not_previewable_image: "The requested file is not a previewable image"
-  hdr_encoder_unavailable: "HDR export requires the heif-enc command from libheif"
+  hdr_encoder_unavailable: "HDR export requires libheif with an AV1 encoder"
   unsupported_output_profile: "Unsupported output color space / transfer combination"
   hdr_requires_grade_avif: "HDR export requires AVIF and the Lumeno grade path"
   grade_not_open: "Open a photo before grading"
