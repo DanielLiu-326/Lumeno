@@ -24,7 +24,7 @@ The same library has a desktop shell and a mobile web shell, backed by the same 
 - Browse, upload, download, copy, move, rename, and delete files and folders.
 - Resumable chunked uploads with background task progress.
 - Albums with covers, imports/exports, read-only shares, and per-album permissions.
-- Export to JPEG, PNG, TIFF, WebP, or AVIF, with optional XMP or `.lumeno.json` grading.
+- Export to JPEG, PNG, TIFF, WebP, AVIF, or HEIF/HEIC, with optional XMP or `.lumeno.json` grading.
 - JPEG, PNG, GIF, BMP, WebP, TIFF, HEIC/AVIF (via `libheif`), and RAW (via LibRaw or `darktable-cli`).
 - EXIF capture details; tags, ratings, and color labels written to XMP sidecars.
 - Filter by date, camera, lens, tag, rating, color label, and format; timeline and virtual scrolling.
@@ -50,7 +50,7 @@ The same library has a desktop shell and a mobile web shell, backed by the same 
 | Duplicate prevention on import | Partial: exact/near duplicate detection and a recommended keeper exist; import still does not skip duplicates automatically. |
 | Recycle bin | Not yet; deletion is currently permanent. Design is in [docs/recycle-bin.md](docs/recycle-bin.md). |
 | Offline mode | Not yet. |
-| HDR output | 10-bit Rec.2020 PQ/HLG AVIF via the in-process libheif AV1 encoder; set color space/transfer on the Export node; format/quality/size in the export dialog; Lumeno grade only. |
+| HDR output | 10-bit Rec.2020 PQ/HLG AVIF, or HEIF/HEIC via the in-process libheif encoder; set color space/transfer on the Export node; format/quality/size in the export dialog; Lumeno grade only. |
 | Native mobile app | Not yet; the mobile shell is a responsive web/PWA surface. |
 | Windows | Not supported; LibRaw through `rsraw-sys` does not support MSVC. |
 
@@ -145,7 +145,7 @@ docker run --rm lumeno:local sh -c 'ldconfig -p | grep libheif'
 - Node.js 20+ and npm.
 - A C/C++ toolchain (`cc`, `c++`). LibRaw is compiled by `cc` at build time.
 - `pkg-config` for `libheif-sys`.
-- `libheif` development headers, version **>= 1.17**. The crate enables `libheif-rs/v1_17` and does not use `embedded-libheif`, so a system library is required. HDR AVIF also needs an AV1 encoder plugin such as AOM.
+- `libheif` development headers, version **>= 1.17**. The crate enables `libheif-rs/v1_17` and does not use `embedded-libheif`, so a system library is required. HDR AVIF needs an AV1 encoder plugin such as AOM; HEIF/HEIC export needs an HEVC encoder plugin such as x265.
 - `libclang` for `rsraw-sys`/`bindgen`. Set `LIBCLANG_PATH` if it is not found automatically.
 
 **macOS**

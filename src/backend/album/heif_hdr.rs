@@ -1,4 +1,4 @@
-//! In-process HDR AVIF encoding through the libheif C API.
+//! In-process HDR AVIF/HEIF encoding through the libheif C API.
 //!
 //! `libheif-rs` exposes the nclx color profile but only a setter for color
 //! primaries. HDR needs transfer, matrix and full-range as well, so this module
@@ -12,11 +12,29 @@ use libheif_sys as lh;
 
 use crate::grade::HdrTransfer;
 
-/// Whether libheif has an AV1 encoder available for HDR output.
-pub(crate) fn hdr_supported() -> bool {
-    unsafe {
-        lh::heif_have_encoder_for_format(lh::heif_compression_format_heif_compression_AV1) != 0
+/// HEIF compression format for an HDR export.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HdrCodec {
+    Av1,
+    Hevc,
+}
+
+impl HdrCodec {
+    fn compression(self) -> lh::heif_compression_format {
+        match self {
+            Self::Av1 => lh::heif_compression_format_heif_compression_AV1,
+            Self::Hevc => lh::heif_compression_format_heif_compression_HEVC,
+        }
     }
+}
+
+/// Whether libheif has an AV1 encoder available for HDR previews.
+pub(crate) fn hdr_supported() -> bool {
+    hdr_supported_for(HdrCodec::Av1)
+}
+
+pub(crate) fn hdr_supported_for(codec: HdrCodec) -> bool {
+    unsafe { lh::heif_have_encoder_for_format(codec.compression()) != 0 }
 }
 
 /// Encode a display-referred linear RGB frame as a 10-bit Rec.2020 PQ/HLG
@@ -30,12 +48,34 @@ pub(crate) fn encode_avif_hdr(
     reference_white_nits: f32,
     quality: u8,
 ) -> Result<Vec<u8>, String> {
+    encode_hdr(
+        width,
+        height,
+        rgb,
+        transfer,
+        reference_white_nits,
+        quality,
+        HdrCodec::Av1,
+    )
+}
+
+/// Encode a display-referred linear RGB frame as a 10-bit Rec.2020 PQ/HLG
+/// AVIF or HEIF/HEIC.
+pub(crate) fn encode_hdr(
+    width: u32,
+    height: u32,
+    rgb: &[f32],
+    transfer: HdrTransfer,
+    reference_white_nits: f32,
+    quality: u8,
+    codec: HdrCodec,
+) -> Result<Vec<u8>, String> {
     let expected = width as usize * height as usize * 3;
     if width == 0 || height == 0 || rgb.len() != expected {
         return Err("invalid HDR image dimensions".to_string());
     }
-    if !hdr_supported() {
-        return Err("libheif has no AV1 encoder".to_string());
+    if !hdr_supported_for(codec) {
+        return Err("libheif has no HDR encoder for this format".to_string());
     }
 
     let mut context: *mut lh::heif_context = ptr::null_mut();
@@ -52,7 +92,7 @@ pub(crate) fn encode_avif_hdr(
         }
         check(lh::heif_context_get_encoder_for_format(
             context,
-            lh::heif_compression_format_heif_compression_AV1,
+            codec.compression(),
             &mut encoder,
         ))?;
         check(lh::heif_encoder_set_lossy_quality(

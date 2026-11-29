@@ -29,9 +29,9 @@ use crate::backend::i18n::{RequestLocale, tr};
 use crate::grade::{
     CameraColor, CancelFlag, Document, FieldKind, FieldSpec, Frame, GradeNode, NodePatch,
     OutputProfile, Rgba, affected, apply_node_params, apply_saved_document, auto_exposure_ev,
-    bake_view, default_params, document_json, document_with_initial_ev, ensure_grade_lut, fields,
-    frame_from_camera_rgb, frame_from_image, params_json, parse_camera_profile, render_cancellable,
-    title_key, user_root_from_photo,
+    bake_view, bake_view_frame, default_params, document_json, document_with_initial_ev,
+    ensure_grade_lut, fields, frame_from_camera_rgb, frame_from_image, params_json,
+    parse_camera_profile, render_cancellable, title_key, user_root_from_photo,
 };
 
 const SMALL_EDGE: u32 = crate::backend::constants::DETAIL_PREVIEW_SIZE;
@@ -763,6 +763,8 @@ fn execute_prepared(mut prepared: Prepared) -> Result<Value, String> {
     let quality = session.preview_quality;
     let preview_profile = preview_profile_for(&session.doc, session.hdr_preview);
     session.preview_profile = preview_profile;
+    let histogram_profile = output_profile_for_doc(&session.doc).unwrap_or(preview_profile);
+    let histogram = histogram_json(&rendered.frame, histogram_profile);
     let Some((bytes, content_type)) =
         preview_image(&rendered.preview, &rendered.frame, preview_profile, quality)
     else {
@@ -797,6 +799,7 @@ fn execute_prepared(mut prepared: Prepared) -> Result<Value, String> {
             "preview": preview,
             "view": view,
             "hdr_preview": preview_profile.is_hdr(),
+            "histogram": histogram,
         }));
     }
     session.small_cache = cache;
@@ -814,6 +817,7 @@ fn execute_prepared(mut prepared: Prepared) -> Result<Value, String> {
             "preview": preview,
             "view": view,
             "hdr_preview": preview_profile.is_hdr(),
+            "histogram": histogram,
         }));
     }
     Ok(json!({
@@ -821,7 +825,39 @@ fn execute_prepared(mut prepared: Prepared) -> Result<Value, String> {
         "preview": preview,
         "view": view,
         "hdr_preview": preview_profile.is_hdr(),
+        "histogram": histogram,
     }))
+}
+
+/// Display-referred RGB histogram. HDR data gets four stops of headroom above
+/// the 203-nit reference white; the host draws the reference line at
+/// `reference_white / max_value`.
+fn histogram_json(frame: &Frame, profile: OutputProfile) -> Value {
+    let viewed = bake_view_frame(frame);
+    let width = viewed.width as usize;
+    let height = viewed.height as usize;
+    let rgb = viewed.rgb();
+    let max_value = if profile.is_hdr() { 4.0 } else { 1.0 };
+    let mut channels = [vec![0u32; 256], vec![0u32; 256], vec![0u32; 256]];
+    let total = width.saturating_mul(height);
+    if total > 0 && rgb.len() >= total * 3 {
+        let step = (total / 200_000).max(1);
+        for pixel in (0..total).step_by(step) {
+            let base = pixel * 3;
+            for channel in 0..3 {
+                let value = (rgb[base + channel] / max_value).clamp(0.0, 1.0);
+                let bin = (value * 255.0).round() as usize;
+                channels[channel][bin] += 1;
+            }
+        }
+    }
+    json!({
+        "bins": 256,
+        "max_value": max_value,
+        "reference_white": 1.0,
+        "hdr": profile.is_hdr(),
+        "channels": channels,
+    })
 }
 
 fn view_json(degrees: f32, roi: [f32; 4]) -> Value {
@@ -972,22 +1008,27 @@ pub async fn render_grade_export(
             let Some(transfer) = output.hdr_transfer() else {
                 unreachable!("is_hdr implies a transfer");
             };
-            if out_ext != "avif" {
-                return Err(AppError::BadRequest(
-                    "HDR export is only available as AVIF".to_string(),
-                ));
-            }
+            let codec = match out_ext.as_str() {
+                "avif" => crate::backend::album::heif_hdr::HdrCodec::Av1,
+                "heif" | "heic" => crate::backend::album::heif_hdr::HdrCodec::Hevc,
+                _ => {
+                    return Err(AppError::BadRequest(
+                        "HDR export is only available as AVIF or HEIF".to_string(),
+                    ));
+                }
+            };
             let output_frame = crate::grade::resize_frame_to_max_width(
                 &crate::grade::bake_view_frame(&rendered.frame),
                 max_width,
             );
-            return crate::backend::album::heif_hdr::encode_avif_hdr(
+            return crate::backend::album::heif_hdr::encode_hdr(
                 output_frame.width,
                 output_frame.height,
                 output_frame.rgb(),
                 transfer,
                 output.reference_white_nits(),
                 quality.clamp(1, 100) as u8,
+                codec,
             )
             .map_err(AppError::Unknown);
         }
@@ -1046,6 +1087,12 @@ fn encode_rgba(
         }
         "avif" => {
             bytes = crate::backend::album::media::encode_avif(
+                &image::DynamicImage::ImageRgba8(img),
+                quality.clamp(1, 100) as u8,
+            )?;
+        }
+        "heif" | "heic" => {
+            bytes = crate::backend::album::media::encode_heif(
                 &image::DynamicImage::ImageRgba8(img),
                 quality.clamp(1, 100) as u8,
             )?;

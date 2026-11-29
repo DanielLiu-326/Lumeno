@@ -50,7 +50,7 @@ Lumeno 是一个自托管的个人照片与文件库。后端使用 Rust/Axum，
 | 导入时去重 | 部分：已有完全/近似重复检测和推荐保留项，但导入不会自动跳过重复。 |
 | 回收站 | 未做；当前删除仍是永久删除。设计见 [docs/recycle-bin.md](docs/recycle-bin.md)。 |
 | 离线模式 | 未做。 |
-| HDR 输出 | 通过进程内 libheif AV1 编码器输出 10-bit Rec.2020 PQ/HLG AVIF；色彩空间/曲线在 Export 节点设置，格式/质量/尺寸在导出对话框选择；仅 Lumeno 调色。 |
+| HDR 输出 | 通过进程内 libheif 编码器输出 10-bit Rec.2020 PQ/HLG AVIF 或 HEIF/HEIC；色彩空间/曲线在 Export 节点设置，格式/质量/尺寸在导出对话框选择；仅 Lumeno 调色。 |
 | 原生手机 App | 未做；手机壳是响应式 Web/PWA 界面。 |
 | Windows | 不支持；`rsraw-sys` 不支持 MSVC。 |
 
@@ -145,7 +145,7 @@ docker run --rm lumeno:local sh -c 'ldconfig -p | grep libheif'
 - Node.js 20+ 与 npm。
 - C/C++ 工具链（`cc`、`c++`）。LibRaw 在构建时由 `cc` 编译。
 - `pkg-config`，`libheif-sys` 用它探测系统库。
-- `libheif` 开发包，版本 **>= 1.17**。`Cargo.toml` 启用了 `libheif-rs/v1_17`，没有启用 `embedded-libheif`，所以必须使用系统库。HDR AVIF 还需要 AOM 等 AV1 编码器插件。
+- `libheif` 开发包，版本 **>= 1.17**。`Cargo.toml` 启用了 `libheif-rs/v1_17`，没有启用 `embedded-libheif`，所以必须使用系统库。HDR AVIF 需要 AOM 等 AV1 编码器插件；HEIF/HEIC 导出需要 x265 等 HEVC 编码器插件。
 - `libclang`，`rsraw-sys` 的 `bindgen` 需要；找不到时设置 `LIBCLANG_PATH`。
 
 **macOS**

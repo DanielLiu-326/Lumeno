@@ -75,6 +75,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     libheif1 \
     libheif-plugin-aomdec \
     libheif-plugin-aomenc \
+    libheif-plugin-x265 \
     libvulkan1 \
     mesa-vulkan-drivers \
     && if [ "${INSTALL_DARKTABLE}" = "true" ]; then \

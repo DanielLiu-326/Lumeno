@@ -355,6 +355,19 @@ fn encode_thumbnail(
 
 /// Encode an 8-bit SDR image as an AVIF using libheif.
 pub(crate) fn encode_avif(image: &image::DynamicImage, quality: u8) -> Result<Vec<u8>, String> {
+    encode_heif_with_format(image, quality, libheif_rs::CompressionFormat::Av1)
+}
+
+/// Encode an 8-bit SDR image as HEIF/HEIC using libheif's HEVC encoder.
+pub(crate) fn encode_heif(image: &image::DynamicImage, quality: u8) -> Result<Vec<u8>, String> {
+    encode_heif_with_format(image, quality, libheif_rs::CompressionFormat::Hevc)
+}
+
+fn encode_heif_with_format(
+    image: &image::DynamicImage,
+    quality: u8,
+    format: libheif_rs::CompressionFormat,
+) -> Result<Vec<u8>, String> {
     let rgb = image.to_rgb8();
     let (width, height) = rgb.dimensions();
     let mut heif = libheif_rs::Image::new(
@@ -385,7 +398,7 @@ pub(crate) fn encode_avif(image: &image::DynamicImage, quality: u8) -> Result<Ve
     let lib_heif = libheif_rs::LibHeif::new();
     let mut context = libheif_rs::HeifContext::new().map_err(|e| e.to_string())?;
     let mut encoder = lib_heif
-        .encoder_for_format(libheif_rs::CompressionFormat::Av1)
+        .encoder_for_format(format)
         .map_err(|e| e.to_string())?;
     encoder
         .set_quality(libheif_rs::EncoderQuality::Lossy(quality))
@@ -1690,6 +1703,7 @@ pub async fn api_albums_export(
         "tiff" | "tif" => ("tiff", "image/tiff"),
         "webp" => ("webp", "image/webp"),
         "avif" => ("avif", "image/avif"),
+        "heif" | "heic" => ("heif", "image/heif"),
         _ => {
             return Err(AppError::BadRequest(tr(
                 locale.as_str(),
@@ -1716,7 +1730,8 @@ pub async fn api_albums_export(
             | ("png", "png")
             | ("tif" | "tiff", "tiff")
             | ("webp", "webp")
-            | ("avif", "avif") => true,
+            | ("avif", "avif")
+            | ("heic" | "heif", "heif") => true,
             _ => false,
         };
         if same_format && max_width == 0 {

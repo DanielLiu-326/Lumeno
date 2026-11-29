@@ -1198,6 +1198,7 @@ fn export_extension(format: &str) -> Option<&'static str> {
         "tiff" | "tif" => Some("tiff"),
         "webp" => Some("webp"),
         "avif" => Some("avif"),
+        "heif" | "heic" => Some("heif"),
         _ => None,
     }
 }
@@ -1215,6 +1216,7 @@ fn same_export_format(path: &Path, out_ext: &str) -> bool {
             | ("tif" | "tiff", "tiff")
             | ("webp", "webp")
             | ("avif", "avif")
+            | ("heic" | "heif", "heif")
     )
 }
 
