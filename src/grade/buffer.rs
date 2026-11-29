@@ -89,6 +89,7 @@ pub(crate) static MOSAIC: &[DataType] = &[DataType::Mosaic];
 pub(crate) static LINEAR_RGB: &[DataType] = &[DataType::LinearRgb];
 pub(crate) static MOSAIC_OR_LINEAR: &[DataType] = &[DataType::Mosaic, DataType::LinearRgb];
 pub(crate) static DISPLAY_RGB: &[DataType] = &[DataType::DisplayRgb];
+pub(crate) static GEOMETRY_RGB: &[DataType] = &[DataType::LinearRgb, DataType::DisplayRgb];
 pub(crate) static MASK: &[DataType] = &[DataType::Mask];
 
 pub(crate) fn image_in(types: &'static [DataType]) -> InputDesc {

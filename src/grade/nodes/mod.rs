@@ -228,8 +228,12 @@ pub(super) fn linear_image_out() -> Vec<OutputDesc> {
     vec![buffer::image_out(buffer::LINEAR_RGB)]
 }
 
+pub(super) fn geometry_in() -> Vec<InputDesc> {
+    vec![buffer::image_in(buffer::GEOMETRY_RGB), buffer::mask_in()]
+}
+
 pub(super) fn geometry_out() -> Vec<OutputDesc> {
-    vec![buffer::image_out(buffer::LINEAR_RGB), buffer::mask_out()]
+    vec![buffer::image_out(buffer::GEOMETRY_RGB), buffer::mask_out()]
 }
 
 pub(super) fn object(params: &Value) -> Result<&Map<String, Value>, String> {

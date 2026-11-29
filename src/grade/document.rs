@@ -147,11 +147,13 @@ pub fn document_with_initial_ev(
     list.push(vertex("color-zones", nodes::color_zones(), false));
     list.push(vertex("denoise", nodes::denoise(), raw));
     list.push(vertex("sharpen", nodes::sharpen(), raw));
-    list.push(vertex("rotate", nodes::rotate(), true));
-    list.push(vertex("crop", nodes::crop(), true));
     list.push(vertex("sigmoid", nodes::sigmoid(), raw));
     // No cube is selected yet, so the module starts off on both raw and rendered files.
     list.push(vertex("lut", nodes::lut(), false));
+    // Geometry runs last. Changing crop or rotation can reuse the cached
+    // tone/color frame instead of re-running the whole pipeline.
+    list.push(vertex("rotate", nodes::rotate(), true));
+    list.push(vertex("crop", nodes::crop(), true));
     list.push(vertex("export", nodes::export(), true));
     let edges = list
         .windows(2)

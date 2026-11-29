@@ -492,6 +492,8 @@ pub enum Value {
 
 - **Scene tone**：曝光、局部对比等，始终在工作空间的线性光上。
 - **Tone mapping**：sigmoid 等显示映射，负责把场景范围压到显示范围；它不负责输出 primaries/transfer。
+
+- **Geometry last**：`rotate` 和 `crop` 在 tone mapping、LUT 之后、Export 之前执行。它们只改变 view transform / ROI，接受线性或显示参考帧；这样拖动裁剪或旋转时，上游影调、颜色和细节结果可以直接复用缓存。
 - **Output profile**：最终把 tone mapping 后的帧按目标 gamut、transfer、bit depth 输出。SDR 走 `SdrSrgb`；HDR 走 Rec.2020 PQ/HLG（1.0 对应 203 nits）并写入 nclx。
 - **HDR 预览**：调色工作区的预览 profile 跟随 `export` 节点；浏览器报告 HDR 显示支持时使用节点的 HDR profile，否则回退 `SdrSrgb`。导出格式/质量/尺寸仍由导出对话框选择。
 

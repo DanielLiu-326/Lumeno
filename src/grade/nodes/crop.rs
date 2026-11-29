@@ -77,7 +77,7 @@ impl Node for Crop {
     where
         Self: Sized,
     {
-        super::linear_mask_in()
+        super::geometry_in()
     }
 
     fn outputs(_param: &dyn NodeParam) -> Vec<OutputDesc>

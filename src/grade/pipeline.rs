@@ -323,6 +323,9 @@ mod tests {
         let position = |id: &str| pipeline.order().iter().position(|item| item == id);
         assert!(position("input").unwrap() < position("input-color-profile").unwrap());
         assert!(position("input-color-profile").unwrap() < position("exposure").unwrap());
+        assert!(position("sigmoid").unwrap() < position("rotate").unwrap());
+        assert!(position("lut").unwrap() < position("crop").unwrap());
+        assert!(position("crop").unwrap() < position("export").unwrap());
     }
 
     #[test]
