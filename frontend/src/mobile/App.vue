@@ -154,72 +154,6 @@ function settleLayer(el) {
   else if (el === faceLayerRef.value) faceSettled.value = true;
   else if (el === faceCenterLayerRef.value) faceCenterSettled.value = true;
   else if (el === viewLayerRef.value) viewSettled.value = true;
-  requestAnimationFrame(() => repaintMobileApp());
-}
-
-function repaintMobileApp() {
-  const app = document.querySelector(".mobile-app");
-  if (!app) return;
-  app.classList.remove("is-repaint");
-  void app.offsetWidth;
-  app.classList.add("is-repaint");
-  window.setTimeout(() => app.classList.remove("is-repaint"), 40);
-  app.addEventListener("animationend", () => app.classList.remove("is-repaint"), { once: true });
-}
-
-// iOS rasters the first screen lazily while the boot splash still covers it and
-// keeps that low-quality raster afterwards (reads as a gaussian blur on the top
-// region, including the strip under the status bar). An edge-swipe back clears it
-// because it re-inserts the screen node, so do the same here: take the screen and
-// the notch cap out of the DOM, flush layout, and put them back in place. A plain
-// repaint or a `display: contents` swap is not enough on current WebKit.
-function sharpenScreenBoxes() {
-  if (document.querySelector(".mobile-push-layer.is-open")) return;
-  if (document.querySelector("[class*='page-enter-active'], [class*='page-leave-active']")) return;
-  const host = document.querySelector(".mobile-page-host");
-  const cap = document.querySelector(".mobile-notch-cap");
-  const targets = [];
-  if (host) targets.push(...host.children);
-  if (cap) targets.push(cap);
-  const moves = [];
-  for (const el of targets) {
-    if (!(el instanceof HTMLElement) || !el.isConnected || !el.parentNode) continue;
-    moves.push({ el, parent: el.parentNode, next: el.nextSibling });
-  }
-  if (!moves.length) return;
-  for (const { el, parent } of moves) parent.removeChild(el);
-  void document.body.offsetHeight;
-  for (const { el, parent, next } of moves) {
-    if (next && next.parentNode === parent) parent.insertBefore(el, next);
-    else parent.appendChild(el);
-  }
-}
-
-function sharpenAndRepaintMobileApp() {
-  requestAnimationFrame(() => {
-    sharpenScreenBoxes();
-    repaintMobileApp();
-  });
-}
-
-function onLumenoBooted() {
-  // The first screen may still be painting when boot ends; repeat the rebuild a
-  // few times instead of trusting a single 480 ms timer.
-  for (const delay of [120, 480, 1200]) {
-    window.setTimeout(sharpenScreenBoxes, delay);
-  }
-}
-
-// iOS re-rasters the page when a standalone app returns from the background or
-// restores a tab, and the restored raster keeps the soft top region. Rebuild the
-// screen boxes on both events instead of only after boot.
-function onPageShow() {
-  syncAppViewport();
-  sharpenAndRepaintMobileApp();
-}
-
-function onVisibilityChange() {
-  if (document.visibilityState === "visible") sharpenAndRepaintMobileApp();
 }
 
 function releaseLayer(el, settled) {
@@ -233,12 +167,6 @@ function onLayerTransitionEnd(event) {
   if (event.target !== event.currentTarget || event.propertyName !== "transform") return;
   const layer = event.currentTarget;
   if (layer instanceof Element && !layer.classList.contains("is-open")) {
-    // A closing layer re-exposes the screen behind it; WebKit can keep a soft
-    // raster of that region, which reads as a gaussian blur around the top bar.
-    requestAnimationFrame(() => {
-      sharpenScreenBoxes();
-      repaintMobileApp();
-    });
     return;
   }
   settleLayer(layer);
@@ -302,7 +230,6 @@ function sharpenOpenLayers() {
       if (!open.value || !el.classList.contains("is-open") || el.classList.contains("is-instant")) continue;
       settled.value = true;
     }
-    requestAnimationFrame(() => repaintMobileApp());
   });
 }
 
@@ -559,7 +486,7 @@ function toggleTheme() {
   applyTheme(isDark.value ? "light" : "dark", true);
 }
 
-let viewportSettleTimer = 0;
+let viewportSettleTimers = [];
 
 function syncAppViewport(settle = true) {
   const { height, top } = layoutViewportSize();
@@ -567,10 +494,12 @@ function syncAppViewport(settle = true) {
   document.documentElement.style.setProperty("--app-top", `${top}px`);
   scheduleSafeAreaSync();
   if (!settle) return;
-  // iOS can report a momentary short innerHeight while bars or the keyboard
-  // settle; re-measure once so the app (tab bar, sheets) fills the bottom.
-  window.clearTimeout(viewportSettleTimer);
-  viewportSettleTimer = window.setTimeout(() => syncAppViewport(false), 350);
+  // iOS reports transient viewport sizes while the keyboard, toolbar or an
+  // input-method switch settles. Re-measure a few times, not just once.
+  for (const timer of viewportSettleTimers) window.clearTimeout(timer);
+  viewportSettleTimers = [40, 160, 400, 800].map((delay) =>
+    window.setTimeout(() => syncAppViewport(false), delay),
+  );
 }
 
 function openTasks() {
@@ -594,19 +523,7 @@ function closePhotoViewer() {
 function onViewerNav(dir) {
   if (dir > 0) ui.albumPanelRef?.goDetailNext?.();
   else ui.albumPanelRef?.goDetailPrev?.();
-  window.setTimeout(() => {
-    sharpenScreenBoxes();
-    repaintMobileApp();
-  }, 360);
 }
-
-watch(() => ui.viewerPhoto, (photo) => {
-  if (photo) return;
-  requestAnimationFrame(() => {
-    sharpenScreenBoxes();
-    repaintMobileApp();
-  });
-});
 
 function onViewerSave(payload) {
   app.updatePhotoMeta(payload);
@@ -733,16 +650,8 @@ onMounted(() => {
   document.addEventListener("selectstart", preventSelectStart);
   document.addEventListener("dragstart", preventImageDrag);
   window.addEventListener("popstate", onHistoryPop, true);
-  // The first screen is rastered while the splash still covers it; once the
-  // splash is gone, rebuild its box so the top region gets a clean raster.
-  window.addEventListener("lumeno:booted", onLumenoBooted, { once: true });
-  if (!document.getElementById("boot-splash")) {
-    window.setTimeout(sharpenScreenBoxes, 480);
-  }
   window.addEventListener("resize", syncAppViewport);
   window.addEventListener("orientationchange", syncAppViewport);
-  window.addEventListener("pageshow", onPageShow);
-  document.addEventListener("visibilitychange", onVisibilityChange);
   window.addEventListener("focusin", syncAppViewport);
   window.addEventListener("focusout", syncAppViewport);
   window.visualViewport?.addEventListener("resize", syncAppViewport);
@@ -763,17 +672,14 @@ onBeforeUnmount(() => {
   document.removeEventListener("selectstart", preventSelectStart);
   document.removeEventListener("dragstart", preventImageDrag);
   window.removeEventListener("popstate", onHistoryPop, true);
-  window.removeEventListener("lumeno:booted", onLumenoBooted);
   window.removeEventListener("resize", syncAppViewport);
   window.removeEventListener("orientationchange", syncAppViewport);
-  window.removeEventListener("pageshow", onPageShow);
-  document.removeEventListener("visibilitychange", onVisibilityChange);
   window.removeEventListener("focusin", syncAppViewport);
   window.removeEventListener("focusout", syncAppViewport);
   window.visualViewport?.removeEventListener("resize", syncAppViewport);
   window.visualViewport?.removeEventListener("scroll", syncAppViewport);
   if (toastTimer) clearTimeout(toastTimer);
-  window.clearTimeout(viewportSettleTimer);
+  for (const timer of viewportSettleTimers) window.clearTimeout(timer);
 });
 </script>
 
@@ -796,7 +702,7 @@ onBeforeUnmount(() => {
     <div class="mobile-notch-cap" aria-hidden="true"></div>
     <div class="mobile-page-host relative z-10 flex min-h-0 flex-1 flex-col overflow-hidden">
       <RouterView v-slot="{ Component, route: viewRoute }">
-        <Transition :name="pageTransition" :css="Boolean(pageTransition)" @after-enter="sharpenAndRepaintMobileApp" @after-leave="sharpenAndRepaintMobileApp">
+        <Transition :name="pageTransition" :css="Boolean(pageTransition)">
           <KeepAlive include="HomeScreen,AlbumsScreen,FilesScreen,MeScreen">
             <component :is="Component" :key="viewRoute.meta.tab || viewRoute.name" />
           </KeepAlive>

@@ -1119,21 +1119,6 @@ html[data-shell="mobile"].is-frost-deferred * {
     backdrop-filter: none !important;
 }
 
-/* Do not promote these with translate3d. On iOS that leaves the top
-   of the first screen blurred until the next navigation. */
-html.is-layer-kick .mobile-page-host > * {
-    position: absolute !important;
-    inset: 0;
-    overflow: hidden;
-}
-
-html.is-layer-kick .mobile-app,
-html.is-layer-kick .mobile-tabbar,
-html.is-layer-kick .mobile-notch-cap {
-    backface-visibility: visible;
-    -webkit-backface-visibility: visible;
-}
-
 html[data-shell="mobile"] {
     width: calc(100lvw * var(--ui-zoom-inv, 1));
     /* Never sit shorter than the live viewport: a momentary short
@@ -1343,23 +1328,73 @@ html.dark .mobile-topbar {
 }
 
 .mobile-tabbar {
+    --tabbar-fg: rgb(87 83 78);
+    --tabbar-active: var(--accent, #b45309);
     display: flex;
     flex-shrink: 0;
     overflow: hidden;
+    position: relative;
+    isolation: isolate;
     border-top: 1px solid rgb(120 113 108 / 0.18);
-    background: rgb(255 255 255 / 0.72);
-    -webkit-backdrop-filter: blur(22px) saturate(1.5);
-    backdrop-filter: blur(22px) saturate(1.5);
+    background: #f4efe7;
     padding: 0.25rem 0.5rem calc(0.35rem + var(--safe-bottom, 0px));
 }
 
 html.dark .mobile-tabbar,
 .mobile-tabbar-dark {
+    --tabbar-fg: rgb(190 184 178);
+    --tabbar-active: var(--accent, #fbbf24);
     border-top-color: rgb(255 255 255 / 0.08);
-    background: rgb(8 10 16 / 0.72);
+    background: #0f172a;
+}
+
+/* Explicit fallback: do not rely on inherited custom properties for the
+   inactive icons. Some WebKit builds resolve the variable against the page
+   background instead of the tab bar. */
+html.dark .mobile-tabbar-item:not(.is-active),
+.mobile-tabbar-dark .mobile-tabbar-item:not(.is-active) {
+    color: rgb(190 184 178);
+}
+
+html.dark .mobile-tabbar-item.is-active,
+.mobile-tabbar-dark .mobile-tabbar-item.is-active {
+    color: var(--accent, #fbbf24);
+}
+
+html.dark .mobile-tabbar-item svg,
+.mobile-tabbar-dark .mobile-tabbar-item svg {
+    fill: currentColor;
+    stroke: currentColor;
+}
+
+/* WebKit can lose currentColor for SVG children inside a button with a color
+   transition. Paint the inactive icon explicitly. */
+html.dark .mobile-tabbar-item:not(.is-active),
+html.dark .mobile-tabbar-item:not(.is-active) svg,
+html.dark .mobile-tabbar-item:not(.is-active) span,
+html.dark .mobile-tabbar-item:not(.is-active) svg *,
+.mobile-tabbar-dark .mobile-tabbar-item:not(.is-active),
+.mobile-tabbar-dark .mobile-tabbar-item:not(.is-active) svg,
+.mobile-tabbar-dark .mobile-tabbar-item:not(.is-active) span,
+.mobile-tabbar-dark .mobile-tabbar-item:not(.is-active) svg * {
+    color: rgb(190 184 178) !important;
+    fill: rgb(190 184 178) !important;
+    opacity: 1 !important;
+    visibility: visible !important;
+    display: flex !important;
+}
+
+html.dark .mobile-tabbar-item.is-active svg,
+html.dark .mobile-tabbar-item.is-active svg *,
+.mobile-tabbar-dark .mobile-tabbar-item.is-active svg,
+.mobile-tabbar-dark .mobile-tabbar-item.is-active svg * {
+    fill: var(--accent, #fbbf24) !important;
+    color: var(--accent, #fbbf24) !important;
 }
 
 .mobile-tabbar-item {
+    position: relative;
+    z-index: 1;
     display: flex;
     min-height: 2.75rem;
     flex: 1;
@@ -1370,32 +1405,23 @@ html.dark .mobile-tabbar,
     font-size: 0.625rem;
     font-weight: 600;
     letter-spacing: 0.02em;
-    color: rgb(120 113 108);
+    color: var(--tabbar-fg);
     transition: color 180ms ease;
 }
 
 .mobile-tabbar-item svg {
+    fill: currentColor;
+    stroke: currentColor;
+    transform: scale(1);
     transition: transform 180ms ease;
 }
 
 .mobile-tabbar-item.is-active {
-    color: var(--accent, #d97706);
+    color: var(--tabbar-active);
 }
 
 .mobile-tabbar-item.is-active svg {
     transform: scale(1.08);
-}
-
-/* Inactive tab icons must stay legible on the dark frosted bar. Without this
-   the shared stone-500 default is too close to the dark background. */
-html.dark .mobile-tabbar-item,
-.mobile-tabbar-dark .mobile-tabbar-item {
-    color: rgb(168 162 158);
-}
-
-html.dark .mobile-tabbar-item.is-active,
-.mobile-tabbar-dark .mobile-tabbar-item.is-active {
-    color: var(--accent, #f59e0b);
 }
 
 .mobile-icon-btn {
@@ -1720,15 +1746,6 @@ html.dark .mobile-push-frame {
     height: auto;
     transform: none;
     -webkit-transform: none;
-}
-
-.mobile-app.is-repaint {
-    animation: mobile-sharpen 1ms linear;
-}
-
-@keyframes mobile-sharpen {
-    from { opacity: 0.99; }
-    to { opacity: 1; }
 }
 
 .mobile-push-layer.is-instant {

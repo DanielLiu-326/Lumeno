@@ -48,7 +48,7 @@ export function layoutViewportSize() {
   const visualH = vv?.height || innerH;
   const visualTop = vv?.offsetTop || 0;
   const kb = keyboardOpen(visualH, visualTop, innerH);
-  const height = kb ? visualH : (innerH || visualH);
+  const height = kb ? visualH : Math.max(innerH || 0, visualH || 0);
   if (typeof document !== "undefined") {
     document.documentElement.classList.toggle("is-keyboard", kb);
   }
