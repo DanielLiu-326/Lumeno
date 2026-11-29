@@ -26,7 +26,6 @@ const props = defineProps({
   formatSize: { type: Function, required: true },
   availableTags: { type: Array, default: () => [] },
   thumbFor: { type: Function, required: true },
-  isBurstStack: { type: Boolean, default: false },
 });
 
 const emit = defineEmits([
@@ -35,12 +34,12 @@ const emit = defineEmits([
   "export",
   "save-meta",
   "load-more",
-  "scope-album",
 ]);
 
 const nodes = ref([]);
 const preview = ref("");
 const hdrPreview = ref(false);
+const histogram = ref(null);
 let hdrPreviewFallback = false;
 const view = ref({ degrees: 0, roi: { x: 0, y: 0, w: 1, h: 1 } });
 const rev = ref(0);
@@ -70,6 +69,11 @@ const infoWidth = ref(0);
 const viewScale = ref(1);
 const viewX = ref(0);
 const viewY = ref(0);
+const cropAspect = ref("free");
+const cropLock = ref(false);
+const cropHandle = ref(null);
+const cropDrag = ref(null);
+const cropDraft = ref(null);
 const panning = ref(false);
 const navDragging = ref(false);
 const stageSize = ref({ w: 0, h: 0 });
@@ -111,6 +115,7 @@ const exportTransfer = computed(() => {
   const node = nodes.value.find((item) => item.id === "export");
   return node?.params?.transfer || "srgb";
 });
+const hdrOutput = computed(() => ["pq", "hlg"].includes(exportTransfer.value));
 
 const dimensions = computed(() => {
   const photo = props.photo;
@@ -118,10 +123,6 @@ const dimensions = computed(() => {
   return `${photo.width} * ${photo.height}`;
 });
 const durationLabel = computed(() => formatDurationMs(props.photo?.duration_ms));
-const burstPosition = computed(() => {
-  const index = props.photos.findIndex((item) => item?.path === props.photo?.path);
-  return { index: index >= 0 ? index : 0, total: props.photos.length };
-});
 const caption = computed(() => {
   const photo = props.photo;
   if (!photo) return "";
@@ -177,6 +178,7 @@ watch(previewImgRef, () => bindViewObserver());
 watch(infoBodyRef, () => bindViewObserver());
 
 onBeforeUnmount(() => {
+  unbindCropWindow();
   window.removeEventListener("keydown", onPhotoKeydown);
   viewObserver?.disconnect();
   openAbort?.abort();
@@ -266,6 +268,7 @@ async function openSession() {
     }
     rev.value = data.rev;
     hdrPreview.value = !!data.hdr_preview;
+    histogram.value = data.histogram || null;
     nodes.value = data.nodes || [];
     fullReady.value = false;
     opened = true;
@@ -302,6 +305,7 @@ async function requestPreview(revAtStart) {
     if (ctrl.signal.aborted || seq !== previewSeq || rev.value !== revAtStart) return;
     if (!res.ok || !data.preview || data.superseded || fullReady.value) return;
     hdrPreview.value = !!data.hdr_preview;
+    histogram.value = data.histogram || null;
     preview.value = data.preview;
     applyView(data);
   } catch (err) {
@@ -457,6 +461,7 @@ async function postNode(node, signal, seq) {
     }
     if (data.preview) {
       hdrPreview.value = !!data.hdr_preview;
+      histogram.value = data.histogram || null;
       preview.value = data.preview;
       fullReady.value = false;
       applyView(data);
@@ -507,6 +512,13 @@ function selectGroup(id) {
 function toggleExpand(id) {
   menuId.value = "";
   expandedId.value = expandedId.value === id ? "" : id;
+  if (expandedId.value === id && id === "crop") {
+    const node = nodes.value.find((item) => item.id === "crop");
+    if (node && !node.enabled && !node.always_on) {
+      node.enabled = true;
+      markEdited(node);
+    }
+  }
 }
 
 function toggleEnabled(node) {
@@ -697,7 +709,7 @@ const placed = computed(() => {
   const canvasW = imageW * c + imageH * s;
   const canvasH = imageW * s + imageH * c;
   const roi = view.value.roi || { x: 0, y: 0, w: 1, h: 1 };
-  const showCanvas = expandedId.value === "rotate";
+  const showCanvas = expandedId.value === "rotate" || expandedId.value === "crop";
   const frameW = showCanvas ? canvasW : Math.max(canvasW * roi.w, 1);
   const frameH = showCanvas ? canvasH : Math.max(canvasH * roi.h, 1);
   return { imageW, imageH, canvasW, canvasH, roi, showCanvas, frameW, frameH };
@@ -813,13 +825,14 @@ const imageStyle = computed(() => {
   const metrics = viewMetrics.value;
   if (!fit || !metrics) return {};
   if (metrics.mat <= 0) {
+    const w = fit.w * viewScale.value;
+    const h = fit.h * viewScale.value;
     return {
-      width: `${fit.w}px`,
-      height: `${fit.h}px`,
+      width: `${w}px`,
+      height: `${h}px`,
       left: "50%",
       top: "50%",
-      transform: `translate(-50%, -50%) translate(${viewX.value}px, ${viewY.value}px) scale(${viewScale.value})`,
-      transformOrigin: "center center",
+      transform: `translate(calc(-50% + ${viewX.value}px), calc(-50% + ${viewY.value}px))`,
     };
   }
   return {
@@ -829,6 +842,389 @@ const imageStyle = computed(() => {
     top: "50%",
     transform: `translate(calc(-50% + ${viewX.value}px), calc(-50% + ${viewY.value}px))`,
   };
+});
+
+const cropActive = computed(() => expandedId.value === "crop");
+function cropNode() {
+  return nodes.value.find((node) => node.id === "crop") || null;
+}
+const cropRect = computed(() => {
+  const node = cropNode();
+  const draft = cropDraft.value;
+  const params = node?.params || {};
+  return {
+    x: Number(draft?.x ?? params.x ?? 0) || 0,
+    y: Number(draft?.y ?? params.y ?? 0) || 0,
+    w: Number(draft?.w ?? params.w ?? 1) || 1,
+    h: Number(draft?.h ?? params.h ?? 1) || 1,
+  };
+});
+
+function cropRatio() {
+  const imageW = naturalSize.value.w;
+  const imageH = naturalSize.value.h;
+  if (!imageW || !imageH) return null;
+  let pixelRatio = null;
+  if (cropLock.value || cropAspect.value === "original") {
+    pixelRatio = imageW / imageH;
+  } else {
+    const parts = String(cropAspect.value || "").split(":");
+    if (parts.length === 2) {
+      const a = Number(parts[0]);
+      const b = Number(parts[1]);
+      if (a > 0 && b > 0) pixelRatio = a / b;
+    }
+  }
+  // Normalized crop coordinates use fractions of image width/height.
+  // Convert the requested pixel aspect into a normalized w/h ratio.
+  return pixelRatio ? (pixelRatio * imageH) / imageW : null;
+}
+
+function cropImageToStage(ix, iy) {
+  const place = placed.value;
+  const metrics = viewMetrics.value;
+  const fit = fitSize.value;
+  if (!place || !metrics || !fit) return { x: 0, y: 0 };
+  let cx;
+  let cy;
+  let dispW;
+  let dispH;
+  if (metrics.mat <= 0) {
+    cx = stageSize.value.w / 2 + viewX.value;
+    cy = stageSize.value.h / 2 + viewY.value;
+    dispW = fit.w * viewScale.value;
+    dispH = fit.h * viewScale.value;
+  } else {
+    const originX = (stageSize.value.w - metrics.whiteW) / 2 + metrics.mat;
+    const originY = (stageSize.value.h - metrics.whiteH) / 2 + metrics.mat;
+    cx = originX + metrics.clipW / 2 + viewX.value;
+    cy = originY + metrics.clipH / 2 + viewY.value;
+    dispW = metrics.imageW;
+    dispH = metrics.imageH;
+  }
+  const deg = Number(view.value.degrees) || 0;
+  const rad = (deg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const dx = (ix - 0.5) * place.imageW;
+  const dy = (iy - 0.5) * place.imageH;
+  const ux = dx * cos - dy * sin;
+  const uy = dx * sin + dy * cos;
+  const u = 0.5 + ux / place.canvasW;
+  const v = 0.5 + uy / place.canvasH;
+  return {
+    x: cx + (u - 0.5) * dispW,
+    y: cy + (v - 0.5) * dispH,
+  };
+}
+
+function cropStageToImage(px, py) {
+  const place = placed.value;
+  const metrics = viewMetrics.value;
+  const fit = fitSize.value;
+  if (!place || !metrics || !fit) return { x: 0.5, y: 0.5 };
+  let cx;
+  let cy;
+  let dispW;
+  let dispH;
+  if (metrics.mat <= 0) {
+    cx = stageSize.value.w / 2 + viewX.value;
+    cy = stageSize.value.h / 2 + viewY.value;
+    dispW = fit.w * viewScale.value;
+    dispH = fit.h * viewScale.value;
+  } else {
+    const originX = (stageSize.value.w - metrics.whiteW) / 2 + metrics.mat;
+    const originY = (stageSize.value.h - metrics.whiteH) / 2 + metrics.mat;
+    cx = originX + metrics.clipW / 2 + viewX.value;
+    cy = originY + metrics.clipH / 2 + viewY.value;
+    dispW = metrics.imageW;
+    dispH = metrics.imageH;
+  }
+  const u = 0.5 + (px - cx) / dispW;
+  const v = 0.5 + (py - cy) / dispH;
+  const deg = Number(view.value.degrees) || 0;
+  const rad = (deg * Math.PI) / 180;
+  const cos = Math.cos(rad);
+  const sin = Math.sin(rad);
+  const ux = (u - 0.5) * place.canvasW;
+  const uy = (v - 0.5) * place.canvasH;
+  const dx = ux * cos + uy * sin;
+  const dy = -ux * sin + uy * cos;
+  return {
+    x: 0.5 + dx / place.imageW,
+    y: 0.5 + dy / place.imageH,
+  };
+}
+
+const cropGeom = computed(() => {
+  if (!cropActive.value) return null;
+  const place = placed.value;
+  if (!place) return null;
+  const r = cropRect.value;
+  const corners = [
+    cropImageToStage(r.x, r.y),
+    cropImageToStage(r.x + r.w, r.y),
+    cropImageToStage(r.x + r.w, r.y + r.h),
+    cropImageToStage(r.x, r.y + r.h),
+  ];
+  const mid = (a, b) => ({ x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 });
+  const handles = [
+    { key: "nw", x: corners[0].x, y: corners[0].y },
+    { key: "ne", x: corners[1].x, y: corners[1].y },
+    { key: "se", x: corners[2].x, y: corners[2].y },
+    { key: "sw", x: corners[3].x, y: corners[3].y },
+    { key: "n", x: mid(corners[0], corners[1]).x, y: mid(corners[0], corners[1]).y },
+    { key: "s", x: mid(corners[3], corners[2]).x, y: mid(corners[3], corners[2]).y },
+    { key: "e", x: mid(corners[1], corners[2]).x, y: mid(corners[1], corners[2]).y },
+    { key: "w", x: mid(corners[0], corners[3]).x, y: mid(corners[0], corners[3]).y },
+  ];
+  const center = mid(corners[0], corners[2]);
+  handles.push({ key: "move", x: center.x, y: center.y });
+  const verticals = [1 / 3, 2 / 3].map((t) => [
+    cropImageToStage(r.x + r.w * t, r.y),
+    cropImageToStage(r.x + r.w * t, r.y + r.h),
+  ]);
+  const horizontals = [1 / 3, 2 / 3].map((t) => [
+    cropImageToStage(r.x, r.y + r.h * t),
+    cropImageToStage(r.x + r.w, r.y + r.h * t),
+  ]);
+  return {
+    points: corners.map((p) => `${p.x},${p.y}`).join(" "),
+    corners,
+    handles,
+    center,
+    verticals,
+    horizontals,
+  };
+});
+
+function syncCropFields(node) {
+  const params = node.params || {};
+  for (const field of node.fields || []) {
+    if (field.key !== "x" && field.key !== "y" && field.key !== "w" && field.key !== "h") continue;
+    field.value = Number(params[field.key]);
+    field.display = `${(Number(params[field.key]) * 100).toFixed(0)}%`;
+  }
+}
+
+function applyCropAspect(value) {
+  cropAspect.value = value;
+  const node = cropNode();
+  if (!node) return;
+  const ratio = cropRatio();
+  if (ratio) {
+    const r = { ...cropRect.value };
+    const cx = r.x + r.w / 2;
+    const cy = r.y + r.h / 2;
+    if (r.w / r.h > ratio) {
+      r.w = r.h * ratio;
+    } else {
+      r.h = r.w / ratio;
+    }
+    if (r.w > 1) {
+      r.w = 1;
+      r.h = r.w / ratio;
+    }
+    if (r.h > 1) {
+      r.h = 1;
+      r.w = r.h * ratio;
+    }
+    r.x = Math.max(0, Math.min(cx - r.w / 2, 1 - r.w));
+    r.y = Math.max(0, Math.min(cy - r.h / 2, 1 - r.h));
+    commitCropRect(node, r);
+    cropDraft.value = null;
+    node.enabled = true;
+    markEdited(node);
+  }
+}
+
+function commitCropRect(node, rect) {
+  const r = {
+    x: Math.max(0, Math.min(Number(rect.x) || 0, 1)),
+    y: Math.max(0, Math.min(Number(rect.y) || 0, 1)),
+    w: Math.max(0.01, Math.min(Number(rect.w) || 1, 1)),
+    h: Math.max(0.01, Math.min(Number(rect.h) || 1, 1)),
+  };
+  r.w = Math.min(r.w, 1 - r.x);
+  r.h = Math.min(r.h, 1 - r.y);
+  node.params.x = r.x;
+  node.params.y = r.y;
+  node.params.w = r.w;
+  node.params.h = r.h;
+  syncCropFields(node);
+}
+
+function cropStagePoint(event) {
+  const rect = stageRef.value?.getBoundingClientRect();
+  if (!rect) return { x: 0, y: 0 };
+  return { x: event.clientX - rect.left, y: event.clientY - rect.top };
+}
+
+function cropHandleAt(point) {
+  const geom = cropGeom.value;
+  if (!geom) return null;
+  let best = null;
+  let bestDist = 14;
+  for (const handle of geom.handles) {
+    const d = Math.hypot(handle.x - point.x, handle.y - point.y);
+    if (d < bestDist) {
+      bestDist = d;
+      best = handle.key;
+    }
+  }
+  if (best) return best;
+  if (pointInPolygon(point, geom.corners)) return "move";
+  return null;
+}
+
+function pointInPolygon(point, polygon) {
+  if (!polygon || polygon.length < 3) return false;
+  let inside = false;
+  for (let i = 0, j = polygon.length - 1; i < polygon.length; j = i++) {
+    const a = polygon[i];
+    const b = polygon[j];
+    const intersect = (a.y > point.y) !== (b.y > point.y)
+      && point.x < ((b.x - a.x) * (point.y - a.y)) / (b.y - a.y) + a.x;
+    if (intersect) inside = !inside;
+  }
+  return inside;
+}
+
+function applyCropDrag(ix, iy) {
+  const drag = cropDrag.value;
+  if (!drag) return;
+  const r = { ...drag.startRect };
+  const dx = ix - drag.start.x;
+  const dy = iy - drag.start.y;
+  const min = 0.01;
+  const ratio = cropRatio();
+  const handle = drag.handle;
+  if (handle === "move") {
+    r.x = Math.max(0, Math.min(r.x + dx, 1 - r.w));
+    r.y = Math.max(0, Math.min(r.y + dy, 1 - r.h));
+  } else if (["nw", "ne", "sw", "se"].includes(handle)) {
+    const anchorX = handle.includes("e") ? r.x : r.x + r.w;
+    const anchorY = handle.includes("s") ? r.y : r.y + r.h;
+    let w = Math.abs(ix - anchorX);
+    let h = Math.abs(iy - anchorY);
+    if (ratio) {
+      if (w / h > ratio) w = h * ratio;
+      else h = w / ratio;
+    }
+    w = Math.max(min, w);
+    h = Math.max(min, h);
+    const x1 = Math.min(anchorX, anchorX - (handle.includes("w") ? w : -w));
+    const y1 = Math.min(anchorY, anchorY - (handle.includes("n") ? h : -h));
+    let x2 = x1 + w;
+    let y2 = y1 + h;
+    x2 = Math.max(x1 + min, Math.min(x2, 1));
+    y2 = Math.max(y1 + min, Math.min(y2, 1));
+    x1 = Math.max(0, Math.min(x1, x2 - min));
+    y1 = Math.max(0, Math.min(y1, y2 - min));
+    r.x = x1;
+    r.y = y1;
+    r.w = x2 - x1;
+    r.h = y2 - y1;
+  } else {
+    const cx = r.x + r.w / 2;
+    const cy = r.y + r.h / 2;
+    if (handle === "n") {
+      r.h = Math.max(min, r.y + r.h - iy);
+      r.y = iy;
+    } else if (handle === "s") {
+      r.h = Math.max(min, iy - r.y);
+    } else if (handle === "w") {
+      r.w = Math.max(min, r.x + r.w - ix);
+      r.x = ix;
+    } else if (handle === "e") {
+      r.w = Math.max(min, ix - r.x);
+    }
+    if (ratio) {
+      if (handle === "n" || handle === "s") {
+        r.w = r.h * ratio;
+        r.x = cx - r.w / 2;
+      } else {
+        r.h = r.w / ratio;
+        r.y = cy - r.h / 2;
+      }
+    }
+    r.x = Math.max(0, Math.min(r.x, 1 - r.w));
+    r.y = Math.max(0, Math.min(r.y, 1 - r.h));
+    r.w = Math.max(min, Math.min(r.w, 1 - r.x));
+    r.h = Math.max(min, Math.min(r.h, 1 - r.y));
+  }
+  cropDraft.value = r;
+}
+
+function bindCropWindow() {
+  window.addEventListener("pointermove", onCropPointerMove);
+  window.addEventListener("pointerup", onCropPointerUp);
+  window.addEventListener("pointercancel", onCropPointerUp);
+  window.addEventListener("blur", onCropPointerUp);
+}
+
+function unbindCropWindow() {
+  window.removeEventListener("pointermove", onCropPointerMove);
+  window.removeEventListener("pointerup", onCropPointerUp);
+  window.removeEventListener("pointercancel", onCropPointerUp);
+  window.removeEventListener("blur", onCropPointerUp);
+}
+
+function onCropPointerDown(event) {
+  if (!cropActive.value || !cropGeom.value) return;
+  const node = cropNode();
+  if (!node) return;
+  const point = cropStagePoint(event);
+  const handle = cropHandleAt(point);
+  if (!handle) return;
+  event.preventDefault();
+  event.stopPropagation();
+  const rect = cropRect.value;
+  const start = cropStageToImage(point.x, point.y);
+  cropDrag.value = { handle, startRect: { ...rect }, start };
+  cropHandle.value = handle;
+  bindCropWindow();
+}
+
+function onCropPointerMove(event) {
+  if (!cropDrag.value) return;
+  const point = cropStagePoint(event);
+  const img = cropStageToImage(point.x, point.y);
+  applyCropDrag(img.x, img.y);
+}
+
+function onCropPointerUp() {
+  if (!cropDrag.value) return;
+  unbindCropWindow();
+  const node = cropNode();
+  if (node) {
+    commitCropRect(node, cropRect.value);
+    node.enabled = true;
+    markEdited(node);
+  }
+  cropDrag.value = null;
+  cropHandle.value = null;
+  cropDraft.value = null;
+}
+
+function toggleCropLock() {
+  cropLock.value = !cropLock.value;
+  if (cropLock.value) applyCropAspect("original");
+}
+
+watch(expandedId, (id) => {
+  if (id !== "crop") {
+    cropDrag.value = null;
+    cropHandle.value = null;
+    cropDraft.value = null;
+  }
+});
+
+watch(naturalSize, (size) => {
+  if (!size.w || !size.h) return;
+  if (cropAspect.value === "original" || cropLock.value) {
+    applyCropAspect(cropAspect.value);
+  }
 });
 
 watch(fitSize, (next, prev) => {
@@ -1145,18 +1541,6 @@ defineExpose({ syncMeta });
         @pointerup="onStagePointerUp"
         @pointercancel="onStagePointerUp"
         @dblclick="resetView">
-        <div
-          v-if="isBurstStack && photo && photos.length > 1"
-          class="absolute left-3 top-3 z-20 flex items-center gap-2 rounded-full bg-black/60 px-3 py-1.5 text-xs text-white backdrop-blur-sm"
-        >
-          <span class="font-medium">{{ t('grade.burstGroup') }}</span>
-          <span class="tabular-nums text-white/75">{{ burstPosition.index + 1 }} / {{ burstPosition.total }}</span>
-          <button
-            type="button"
-            class="rounded-full bg-white/15 px-2 py-0.5 text-[11px] hover:bg-white/25"
-            @click.stop="$emit('scope-album')"
-          >{{ t('grade.showAlbum') }}</button>
-        </div>
         <div v-if="preview" class="absolute" :style="whiteStyle">
           <div class="absolute overflow-hidden" :style="clipStyle">
             <div class="absolute" :class="placed?.showCanvas ? '' : 'overflow-hidden'" :style="imageStyle">
@@ -1167,7 +1551,7 @@ defineExpose({ syncMeta });
                   @load="onPreviewLoad"
                   @error="onPreviewError" />
               </div>
-              <div v-if="placed?.showCanvas" class="pointer-events-none absolute inset-0 overflow-hidden">
+              <div v-if="expandedId === 'rotate'" class="pointer-events-none absolute inset-0 overflow-hidden">
                 <div class="absolute border-2 border-white shadow-[0_0_0_999px_rgba(0,0,0,0.55)]"
                   :style="{
                     left: `${(view.roi?.x || 0) * 100}%`,
@@ -1179,6 +1563,32 @@ defineExpose({ syncMeta });
             </div>
           </div>
         </div>
+        <svg
+          v-if="cropGeom"
+          class="absolute inset-0 z-20 touch-none"
+          :viewBox="`0 0 ${stageSize.w} ${stageSize.h}`"
+          width="100%"
+          height="100%"
+          @pointerdown.stop.prevent="onCropPointerDown">
+          <path :d="`M0 0H${stageSize.w}V${stageSize.h}H0Z M${cropGeom.points}Z`" fill="rgba(0,0,0,0.45)" fill-rule="evenodd" />
+          <polygon :points="cropGeom.points" fill="none" stroke="rgba(255,255,255,0.9)" stroke-width="1.5" />
+          <template v-for="(line, index) in cropGeom.verticals" :key="`v${index}`">
+            <line :x1="line[0].x" :y1="line[0].y" :x2="line[1].x" :y2="line[1].y" stroke="rgba(255,255,255,0.35)" stroke-dasharray="3 4" />
+          </template>
+          <template v-for="(line, index) in cropGeom.horizontals" :key="`h${index}`">
+            <line :x1="line[0].x" :y1="line[0].y" :x2="line[1].x" :y2="line[1].y" stroke="rgba(255,255,255,0.35)" stroke-dasharray="3 4" />
+          </template>
+          <circle
+            v-for="handle in cropGeom.handles"
+            :key="handle.key"
+            :cx="handle.x"
+            :cy="handle.y"
+            r="7"
+            fill="#ffffff"
+            stroke="#18181b"
+            stroke-width="1.5"
+            :class="cropHandle === handle.key ? 'opacity-100' : 'opacity-90'" />
+        </svg>
         <IconGrade v-if="loading || (preview && !fullReady)"
           class="pointer-events-none absolute left-3 top-3 z-10 h-7 w-7 animate-spin"
           :title="loading ? t('grade.loading') : ''" />
@@ -1190,7 +1600,7 @@ defineExpose({ syncMeta });
       <aside class="flex w-80 shrink-0 flex-col border-l"
         :class="isDark ? 'border-white/12' : 'border-stone-900/15'"
         @click.stop>
-        <GradeHistogram :src="preview" :caption="caption" :is-dark="isDark" :hdr="hdrPreview" :hdr-transfer="exportTransfer" />
+        <GradeHistogram :src="preview" :caption="caption" :is-dark="isDark" :hdr="hdrOutput" :hdr-transfer="exportTransfer" :histogram="histogram" />
         <div class="app-split-b flex shrink-0 gap-1 px-2 py-1.5">
           <button v-for="id in GROUP_ORDER" :key="id" type="button"
             class="flex h-9 flex-1 items-center justify-center rounded-md transition"
@@ -1285,9 +1695,13 @@ defineExpose({ syncMeta });
                 :is="nodeView(node.id)"
                 :node="node"
                 :is-dark="isDark"
+                :crop-aspect="cropAspect"
+                :crop-lock="cropLock"
                 @slider="({ field, value }) => onSlider(node, field, value)"
                 @choice="({ field, option, index }) => onChoice(node, field, option, index)"
                 @toggle="({ field, on }) => onToggle(node, field, on)"
+                @crop-aspect="applyCropAspect"
+                @crop-lock="toggleCropLock"
                 @pick="markEdited(node)"
                 @import-profile="(file) => importProfile(file)"
               />
@@ -1340,7 +1754,7 @@ defineExpose({ syncMeta });
       :thumb-for="thumbFor"
       :height="stripHeight"
       @select="pickPhoto"
-      @load-more="!isBurstStack && emit('load-more')"
+      @load-more="emit('load-more')"
     />
   </div>
 </template>

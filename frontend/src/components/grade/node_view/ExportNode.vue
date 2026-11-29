@@ -15,7 +15,7 @@ const emit = defineEmits(["slider", "choice", "toggle"]);
   <p
     class="px-2 py-2 text-xs leading-relaxed"
     :class="isDark ? 'text-stone-400' : 'text-stone-500'"
-  >{{ t('grade.exportPlaceholder') }}</p>
+  >{{ t('grade.exportProfileHint') }}</p>
   <NodeField
     v-for="field in node.fields"
     :key="field.key"

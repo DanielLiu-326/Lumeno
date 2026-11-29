@@ -372,13 +372,11 @@ const detailNavPhotos = ref(null);
 /** path → the stack member list that contains it, for the active viewer session. */
 const detailStackByPath = ref(new Map());
 let detailBurstToken = 0;
-const gradeStackPhotos = ref([]);
 const gradeAlbumPhotos = ref([]);
 let gradeExpandToken = 0;
 watch(gradeView, (open) => {
   if (!open) {
     gradeExpandToken += 1;
-    gradeStackPhotos.value = [];
     gradeAlbumPhotos.value = [];
   }
 });
@@ -514,6 +512,7 @@ const exportDirectCopy = computed(() => {
     case "tiff": return srcExt === "tif" || srcExt === "tiff";
     case "webp": return srcExt === "webp";
     case "avif": return srcExt === "avif";
+    case "heif": return srcExt === "heic" || srcExt === "heif";
     default: return false;
   }
 });
@@ -857,7 +856,7 @@ const showingDesktopSearch = computed(() => desktopSearchPhotos.value !== null);
 watch(
   () => [props.albumPhotos.length, showingDesktopSearch.value],
   () => {
-    if (gradeView.value && gradeStackPhotos.value.length <= 1) {
+    if (gradeView.value) {
       void prepareGradeAlbumPhotos();
     }
   },
@@ -1091,7 +1090,6 @@ function enterAlbum(album) {
 function exitAlbum() {
   gradeView.value = false;
   gradePhoto.value = null;
-  gradeStackPhotos.value = [];
   albumHeroId.value = props.currentAlbum;
   selectMode.value = false;
   selectedPhotoPaths.value.clear();
@@ -2264,7 +2262,6 @@ function toggleGradeView() {
   thumbnailPopoverOpen.value = false;
   if (gradeView.value) {
     gradeView.value = false;
-    gradeStackPhotos.value = [];
     return;
   }
   if (isMobile.value) return;
@@ -2273,16 +2270,7 @@ function toggleGradeView() {
     alert(t("grade.noPhoto"));
     return;
   }
-  const stackPhotos = detailStackPhotos.value;
-  gradeStackPhotos.value = Array.isArray(stackPhotos) && stackPhotos.length > 1
-    ? [...stackPhotos]
-    : [];
-  if (gradeStackPhotos.value.length > 1) {
-    gradeExpandToken += 1;
-    gradeAlbumPhotos.value = [];
-  } else {
-    void prepareGradeAlbumPhotos();
-  }
+  void prepareGradeAlbumPhotos();
   if (detailPhoto.value) {
     closeDetail();
     if (detailPhoto.value && !detailClosing.value) return;
@@ -2293,11 +2281,6 @@ function toggleGradeView() {
 
 function onGradeSelect(photo) {
   void useGradePhoto(photo);
-}
-
-function showGradeAlbum() {
-  gradeStackPhotos.value = [];
-  void prepareGradeAlbumPhotos();
 }
 
 function downloadGradePhoto(photo) {
@@ -2986,8 +2969,7 @@ defineExpose({
         <GradeWorkspace
           v-if="gradeView && !isMobile"
           :photo="gradePhoto"
-          :photos="gradeStackPhotos.length > 1 ? gradeStackPhotos : gradeAlbumPhotos"
-          :is-burst-stack="gradeStackPhotos.length > 1"
+          :photos="gradeAlbumPhotos"
           :is-dark="isDark"
           :format-size="formatSize"
           :available-tags="availableTags"
@@ -2997,7 +2979,6 @@ defineExpose({
           @export="exportGradePhoto"
           @save-meta="saveGradeMeta"
           @load-more="handlePhotosScrollNearBottom"
-          @scope-album="showGradeAlbum"
         />
 
         <!-- Photo grid / duplicate groups -->
@@ -3789,11 +3770,12 @@ defineExpose({
               <option value="tiff">TIFF</option>
               <option value="webp">WebP</option>
               <option value="avif">AVIF</option>
+              <option value="heif">HEIF</option>
             </select>
           </div>
 
           <!-- Quality -->
-          <div class="mb-3" v-if="exportForm.format === 'jpeg' || exportForm.format === 'webp' || exportForm.format === 'avif'">
+          <div class="mb-3" v-if="exportForm.format === 'jpeg' || exportForm.format === 'webp' || exportForm.format === 'avif' || exportForm.format === 'heif'">
             <label class="mb-1 block text-xs font-medium" :class="isDark ? 'text-stone-400' : 'text-stone-500'">{{ t('detail.exportQuality') }}: {{ exportForm.quality }}</label>
             <AppSlider v-model="exportForm.quality" :min="1" :max="100" :is-dark="isDark" />
           </div>

@@ -19,6 +19,7 @@ const cell = computed(() => thumb.value + 4);
 const hostRef = ref(null);
 const listRef = ref(null);
 let pending = false;
+let positionedFor = "";
 let resizeObserver = null;
 
 function nearEnd() {
@@ -49,12 +50,20 @@ function onWheel(event) {
 }
 
 function scrollCurrentIntoView() {
+  if (!props.currentPath || positionedFor === props.currentPath) return;
   const index = props.photos.findIndex((item) => item.path === props.currentPath);
   if (index < 0) return;
-  listRef.value?.scrollToIndex(index, { align: "center" });
+  positionedFor = props.currentPath;
+  nextTick(() => {
+    requestAnimationFrame(() => listRef.value?.scrollToIndex(index, { align: "center" }));
+  });
 }
 
-watch(() => props.currentPath, () => nextTick(scrollCurrentIntoView));
+watch(
+  () => [props.currentPath, props.photos.length],
+  () => nextTick(scrollCurrentIntoView),
+  { immediate: true },
+);
 watch(() => props.photos.length, () => {
   nextTick(() => {
     pending = false;
@@ -65,7 +74,10 @@ watch(() => props.photos.length, () => {
 onMounted(() => {
   resizeObserver = new ResizeObserver(() => requestMore());
   if (hostRef.value) resizeObserver.observe(hostRef.value);
-  nextTick(requestMore);
+  nextTick(() => {
+    requestMore();
+    scrollCurrentIntoView();
+  });
 });
 
 onBeforeUnmount(() => {
