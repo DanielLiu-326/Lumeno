@@ -74,6 +74,8 @@ const cropLock = ref(false);
 const cropHandle = ref(null);
 const cropDrag = ref(null);
 const cropDraft = ref(null);
+const pendingCrop = ref(null);
+const cropRenderKey = ref(0);
 const panning = ref(false);
 const navDragging = ref(false);
 const stageSize = ref({ w: 0, h: 0 });
@@ -151,6 +153,7 @@ watch(() => props.photo?.path, async (path) => {
   view.value = { degrees: 0, roi: { x: 0, y: 0, w: 1, h: 1 } };
   error.value = "";
   naturalSize.value = { w: 0, h: 0 };
+  pendingCrop.value = null;
   resetView();
   activeIds.value = [];
   expandedId.value = "";
@@ -456,15 +459,28 @@ async function postNode(node, signal, seq) {
       return "error";
     }
     const index = nodes.value.findIndex((item) => item.id === node.id);
-    if (index >= 0 && data.node && !pendingPatches.has(node.id)) {
+    const cropPending = pendingCrop.value;
+    const cropResponse = data.node?.id === "crop";
+    const cropMatches = !cropPending
+      || !cropResponse
+      || cropParamsMatch(data.node.params, cropPending);
+    const canApplyView = !cropPending || (cropResponse && cropMatches);
+    if (index >= 0 && data.node && !pendingPatches.has(node.id) && (!cropResponse || cropMatches)) {
       nodes.value.splice(index, 1, data.node);
     }
     if (data.preview) {
       hdrPreview.value = !!data.hdr_preview;
-      histogram.value = data.histogram || null;
+      if (canApplyView) {
+        histogram.value = data.histogram || null;
+        applyView(data);
+      }
       preview.value = data.preview;
       fullReady.value = false;
-      applyView(data);
+    }
+    if (cropResponse && cropMatches) pendingCrop.value = null;
+    if (cropResponse && cropPending && !cropMatches) {
+      const local = nodes.value.find((item) => item.id === "crop");
+      if (local) window.setTimeout(() => markEdited(local), 40);
     }
     sessionRecoveries = 0;
     return "ok";
@@ -560,6 +576,16 @@ function toggleMenu(id) {
 
 function onSlider(node, field, value) {
   const next = Number(value);
+  if (node.id === "crop" && ["x", "y", "w", "h"].includes(field.key)) {
+    const old = { ...node.params };
+    const rect = { ...old, [field.key]: next };
+    commitCropRect(node, rect);
+    pendingCrop.value = { ...node.params };
+    applyOptimisticCrop(old, node.params);
+    node.enabled = true;
+    markEdited(node);
+    return;
+  }
   field.value = next;
   node.params[field.key] = next;
   markEdited(node);
@@ -1031,11 +1057,40 @@ function applyCropAspect(value) {
     }
     r.x = Math.max(0, Math.min(cx - r.w / 2, 1 - r.w));
     r.y = Math.max(0, Math.min(cy - r.h / 2, 1 - r.h));
+    const old = { ...cropRect.value };
     commitCropRect(node, r);
+    pendingCrop.value = { ...r };
+    applyOptimisticCrop(old, r);
     cropDraft.value = null;
+    cropDrag.value = null;
+    cropHandle.value = null;
+    cropRenderKey.value += 1;
     node.enabled = true;
     markEdited(node);
   }
+}
+
+function cropParamsMatch(params, expected) {
+  if (!params || !expected) return false;
+  return ["x", "y", "w", "h"].every((key) => Math.abs(Number(params[key]) - Number(expected[key])) < 0.0005);
+}
+
+function applyOptimisticCrop(oldRect, newRect) {
+  const roi = view.value.roi;
+  if (!roi || !oldRect?.w || !oldRect?.h) return;
+  const preW = roi.w / oldRect.w;
+  const preH = roi.h / oldRect.h;
+  const preX = roi.x - oldRect.x * preW;
+  const preY = roi.y - oldRect.y * preH;
+  view.value = {
+    ...view.value,
+    roi: {
+      x: Math.max(0, Math.min(preX + newRect.x * preW, 1)),
+      y: Math.max(0, Math.min(preY + newRect.y * preH, 1)),
+      w: Math.max(0.01, Math.min(preW * newRect.w, 1)),
+      h: Math.max(0.01, Math.min(preH * newRect.h, 1)),
+    },
+  };
 }
 
 function commitCropRect(node, rect) {
@@ -1170,20 +1225,28 @@ function unbindCropWindow() {
   window.removeEventListener("blur", onCropPointerUp);
 }
 
-function onCropPointerDown(event) {
-  if (!cropActive.value || !cropGeom.value) return;
+function beginCropDrag(event, handle) {
+  if (!cropActive.value || !cropGeom.value || !handle) return;
   const node = cropNode();
   if (!node) return;
-  const point = cropStagePoint(event);
-  const handle = cropHandleAt(point);
-  if (!handle) return;
   event.preventDefault();
   event.stopPropagation();
+  const point = cropStagePoint(event);
   const rect = cropRect.value;
   const start = cropStageToImage(point.x, point.y);
   cropDrag.value = { handle, startRect: { ...rect }, start };
   cropHandle.value = handle;
   bindCropWindow();
+}
+
+function onCropPointerDown(event) {
+  if (!cropActive.value || !cropGeom.value) return;
+  const handle = cropHandleAt(cropStagePoint(event));
+  if (handle) beginCropDrag(event, handle);
+}
+
+function onCropHandlePointerDown(event, handle) {
+  beginCropDrag(event, handle);
 }
 
 function onCropPointerMove(event) {
@@ -1198,7 +1261,11 @@ function onCropPointerUp() {
   unbindCropWindow();
   const node = cropNode();
   if (node) {
-    commitCropRect(node, cropRect.value);
+    const old = { ...node.params };
+    const next = { ...cropRect.value };
+    commitCropRect(node, next);
+    pendingCrop.value = next;
+    applyOptimisticCrop(old, next);
     node.enabled = true;
     markEdited(node);
   }
@@ -1565,6 +1632,7 @@ defineExpose({ syncMeta });
         </div>
         <svg
           v-if="cropGeom"
+          :key="cropRenderKey"
           class="absolute inset-0 z-20 touch-none"
           :viewBox="`0 0 ${stageSize.w} ${stageSize.h}`"
           width="100%"
@@ -1583,11 +1651,13 @@ defineExpose({ syncMeta });
             :key="handle.key"
             :cx="handle.x"
             :cy="handle.y"
-            r="7"
+            :r="handle.key === 'move' ? 9 : 7"
             fill="#ffffff"
             stroke="#18181b"
             stroke-width="1.5"
-            :class="cropHandle === handle.key ? 'opacity-100' : 'opacity-90'" />
+            class="cursor-crosshair"
+            :class="cropHandle === handle.key ? 'opacity-100' : 'opacity-90'"
+            @pointerdown.stop.prevent="onCropHandlePointerDown($event, handle.key)" />
         </svg>
         <IconGrade v-if="loading || (preview && !fullReady)"
           class="pointer-events-none absolute left-3 top-3 z-10 h-7 w-7 animate-spin"
