@@ -757,9 +757,21 @@ fn same_origin_request(headers: &HeaderMap) -> bool {
     let Some(origin_host) = origin_authority(origin) else {
         return false;
     };
-    headers
+    let host_matches = headers
         .get("host")
         .and_then(|v| v.to_str().ok())
+        .is_some_and(|host| origin_host.eq_ignore_ascii_case(host));
+    if host_matches {
+        return true;
+    }
+    // Reverse proxies commonly rewrite Host to the upstream socket but keep
+    // the public authority in X-Forwarded-Host. A browser cannot set this
+    // header on a simple cross-site form, so accepting it does not reopen CSRF.
+    headers
+        .get("x-forwarded-host")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|value| value.split(',').next())
+        .map(str::trim)
         .is_some_and(|host| origin_host.eq_ignore_ascii_case(host))
 }
 
@@ -1114,6 +1126,17 @@ mod security_header_tests {
             "photos.example.com",
             "cross-site"
         )));
+
+        let mut proxied = request_headers(
+            "https://photos.example.com",
+            "127.0.0.1:3000",
+            "same-origin",
+        );
+        proxied.insert(
+            "x-forwarded-host",
+            HeaderValue::from_static("photos.example.com"),
+        );
+        assert!(same_origin_request(&proxied));
     }
 
     #[test]
