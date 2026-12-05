@@ -595,7 +595,7 @@ export function useAlbumApp() {
 
         const targetPath = joinPath(currentPath.value, name.trim());
         try {
-            await apiFetch(`/api/new_folder/${encodePath(targetPath)}`);
+            await apiFetch(`/api/new_folder/${encodePath(targetPath)}`, { method: "POST" });
             setMessage(t("msg.folderCreated", { name }));
             await refreshList();
         } catch (error) {

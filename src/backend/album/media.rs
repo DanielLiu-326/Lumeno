@@ -1713,7 +1713,7 @@ pub async fn api_albums_export(
     };
 
     let quality = payload.quality.unwrap_or(95).clamp(1, 100);
-    let max_width = payload.max_width.unwrap_or(0); // 0 = full size
+    let max_width = payload.max_width.unwrap_or(0).min(16_384); // 0 = full size
     // Download name from the original file
     let stem = source.file_stem().unwrap_or_default().to_string_lossy();
 
@@ -1880,6 +1880,14 @@ async fn collect_album_paths(path: &FsPath, out: &mut Vec<PathBuf>, videos: bool
         return;
     };
     while let Ok(Some(entry)) = dir.next_entry().await {
+        if entry
+            .file_type()
+            .await
+            .map(|kind| kind.is_symlink())
+            .unwrap_or(true)
+        {
+            continue;
+        }
         collect_album_paths(entry.path().as_path(), out, videos).await;
     }
 }

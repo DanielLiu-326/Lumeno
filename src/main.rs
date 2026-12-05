@@ -7,6 +7,8 @@ use axum::routing::{patch, post};
 use axum::{Extension, Router, routing::get};
 use rand::Rng;
 use std::net::SocketAddr;
+#[cfg(unix)]
+use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -77,9 +79,39 @@ fn prepare_directory(path: &std::path::Path) -> std::io::Result<PathBuf> {
     path.canonicalize()
 }
 
+#[cfg(unix)]
+fn set_mode(path: &std::path::Path, mode: u32) -> std::io::Result<()> {
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+}
+
+#[cfg(not(unix))]
+fn set_mode(_path: &std::path::Path, _mode: u32) -> std::io::Result<()> {
+    Ok(())
+}
+
+/// The data root contains originals, session tokens and the HMAC key. Keep it
+/// private even when the process umask or a bind mount would default to 0755.
+fn prepare_data_directory(path: &std::path::Path) -> std::io::Result<PathBuf> {
+    let path = prepare_directory(path)?;
+    set_mode(&path, 0o700)?;
+    for name in [
+        "hmac_key.bin",
+        "users.json",
+        "sessions.json",
+        "settings.json",
+        "webdav_shares.json",
+    ] {
+        let file = path.join(name);
+        if file.exists() {
+            set_mode(&file, 0o600)?;
+        }
+    }
+    Ok(path)
+}
+
 #[tokio::main]
 async fn main() {
-    let data_path = match prepare_directory(std::path::Path::new(DATA_DIR)) {
+    let data_path = match prepare_data_directory(std::path::Path::new(DATA_DIR)) {
         Ok(path) => path,
         Err(error) => {
             eprintln!("Failed to prepare data directory {DATA_DIR}: {error}");
@@ -111,6 +143,19 @@ async fn main() {
         use rand::RngCore;
         let mut key = vec![0u8; 32];
         rand::rng().fill_bytes(&mut key);
+        #[cfg(unix)]
+        {
+            use std::io::Write;
+            use std::os::unix::fs::OpenOptionsExt;
+            let mut file = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .mode(0o600)
+                .open(&hmac_key_file)
+                .expect("Failed to create HMAC key file");
+            file.write_all(&key).expect("Failed to write HMAC key file");
+        }
+        #[cfg(not(unix))]
         std::fs::write(&hmac_key_file, &key).expect("Failed to write HMAC key file");
         eprintln!("Generated new HMAC key at {}", hmac_key_file.display());
         key
@@ -144,16 +189,39 @@ async fn main() {
         ai_service,
     });
 
+    if let Err(error) = backend::settings::purge_orphaned_album_shares(&app_state).await {
+        eprintln!("Warning: failed to purge stale album shares: {error}");
+    }
+    if let Err(error) = backend::settings::purge_orphaned_webdav_shares(&app_state).await {
+        eprintln!("Warning: failed to purge stale WebDAV shares: {error}");
+    }
+
     // Bootstrap an admin user on first run.
     // Username defaults to admin. Password comes from BOOTSTRAP_ADMIN_PASSWORD,
     // or a one-time random value printed to stderr if that env is unset.
     if user_manager.is_empty().await {
         let admin_user =
             std::env::var("BOOTSTRAP_ADMIN_USER").unwrap_or_else(|_| "admin".to_string());
+        if !backend::auth::valid_username(&admin_user) {
+            eprintln!("Bootstrap refused: BOOTSTRAP_ADMIN_USER is not a valid username");
+            std::process::exit(1);
+        }
+        let bootstrap_root = app_state.data_path.join(&admin_user);
+        if bootstrap_root.exists() {
+            eprintln!(
+                "Bootstrap refused: data directory already exists for '{admin_user}'. \
+                 Restore users.json or choose another BOOTSTRAP_ADMIN_USER."
+            );
+            std::process::exit(1);
+        }
         let (admin_pass, generated) = match std::env::var("BOOTSTRAP_ADMIN_PASSWORD") {
             Ok(password) if !password.is_empty() => (password, false),
             _ => (generate_bootstrap_password(), true),
         };
+        if !backend::auth::password_is_acceptable(&admin_pass) {
+            eprintln!("Bootstrap refused: BOOTSTRAP_ADMIN_PASSWORD must be 8-256 characters");
+            std::process::exit(1);
+        }
         let passphrase = app_state.prehash_passphrase(&admin_pass);
         app_state
             .user_manager
@@ -340,7 +408,7 @@ async fn main() {
         .route("/api/download/", get(api_download_file))
         .route("/api/delete", post(api_delete_files))
         .route("/api/rename/{*path}", post(api_rename_file))
-        .route("/api/new_folder/{*path}", get(api_new_folder))
+        .route("/api/new_folder/{*path}", post(api_new_folder))
         .route("/api/copy_files", post(api_copy_files))
         .route("/api/move_files", post(api_move_files))
         .route("/api/get_task_status/{*path}", get(api_get_task_status))

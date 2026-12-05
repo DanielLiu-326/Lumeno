@@ -56,6 +56,13 @@ pub async fn collect_files_to_copy(
     dst: &std::path::Path,
     collected: &mut Vec<(PathBuf, PathBuf)>,
 ) -> (usize, u64) {
+    if tokio::fs::symlink_metadata(source)
+        .await
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(true)
+    {
+        return (0, 0);
+    }
     collected.push((source.to_owned(), dst.to_owned()));
     if source.is_file() {
         let Ok(metadata) = tokio::fs::metadata(source).await else {
@@ -733,6 +740,13 @@ async fn collect_files_to_delete(
     path: &std::path::Path,
     collected: &mut Vec<PathBuf>,
 ) -> (usize, u64) {
+    if tokio::fs::symlink_metadata(path)
+        .await
+        .map(|meta| meta.file_type().is_symlink())
+        .unwrap_or(true)
+    {
+        return (0, 0);
+    }
     if path.is_file() {
         let Ok(metadata) = tokio::fs::metadata(path).await else {
             return (0, 0);
@@ -951,19 +965,26 @@ pub async fn api_get_file_list(
     Ok(create_response(true, &message, 0, Some(response_data)))
 }
 
+fn missing_file_label(path: &std::path::Path) -> String {
+    path.file_name()
+        .and_then(|name| name.to_str())
+        .unwrap_or("file")
+        .to_string()
+}
+
 pub async fn send_file(full_path: PathBuf, disposition: bool) -> Result<Response<Body>, AppError> {
     if !full_path.exists() {
         return Err(AppError::NotFound(trf(
             "en",
             "error.resource_not_found",
-            &[("value", full_path.display().to_string())],
+            &[("value", missing_file_label(&full_path))],
         )));
     }
     if full_path.is_dir() {
         return Err(AppError::NotFound(trf(
             "en",
             "error.resource_not_found",
-            &[("value", full_path.display().to_string())],
+            &[("value", missing_file_label(&full_path))],
         )));
     }
 
@@ -974,7 +995,7 @@ pub async fn send_file(full_path: PathBuf, disposition: bool) -> Result<Response
             return Err(AppError::NotFound(trf(
                 "en",
                 "error.resource_not_found",
-                &[("value", full_path.display().to_string())],
+                &[("value", missing_file_label(&full_path))],
             )));
         }
     };
@@ -982,7 +1003,7 @@ pub async fn send_file(full_path: PathBuf, disposition: bool) -> Result<Response
         AppError::NotFound(trf(
             "en",
             "error.resource_not_found",
-            &[("value", full_path.display().to_string())],
+            &[("value", missing_file_label(&full_path))],
         ))
     })?;
 
@@ -1125,14 +1146,14 @@ pub async fn send_media_range(
         return Err(AppError::NotFound(trf(
             "en",
             "error.resource_not_found",
-            &[("value", full_path.display().to_string())],
+            &[("value", missing_file_label(&full_path))],
         )));
     }
     let metadata = tokio::fs::metadata(&full_path).await.map_err(|_| {
         AppError::NotFound(trf(
             "en",
             "error.resource_not_found",
-            &[("value", full_path.display().to_string())],
+            &[("value", missing_file_label(&full_path))],
         ))
     })?;
     let len = metadata.len();
@@ -1145,7 +1166,7 @@ pub async fn send_media_range(
         AppError::NotFound(trf(
             "en",
             "error.resource_not_found",
-            &[("value", full_path.display().to_string())],
+            &[("value", missing_file_label(&full_path))],
         ))
     })?;
 

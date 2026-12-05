@@ -202,6 +202,7 @@ pub async fn darktable_export(
     quality: u32,
     max_width: u32,
 ) -> Result<(), DecodeError> {
+    let max_width = max_width.min(16_384);
     let config_dir =
         std::env::temp_dir().join(format!("darktable-config-{}", uuid::Uuid::new_v4()));
     tokio::fs::create_dir_all(&config_dir).await.ok();

@@ -124,12 +124,20 @@ The repository includes a multi-stage `Dockerfile` with Ubuntu 24.04, packaged l
 
 ```bash
 docker build --platform linux/amd64 -t lumeno:local .
-docker run -d --name lumeno -p 3000:3000 \
+docker run -d --name lumeno -p 127.0.0.1:3000:3000 \
   -v lumeno-data:/app/dist/data \
-  -e BOOTSTRAP_ADMIN_USER=admin \
-  -e BOOTSTRAP_ADMIN_PASSWORD='replace-with-a-strong-password' \
+  --env-file lumeno.env \
   lumeno:local
 ```
+
+`lumeno.env` must be `0600` and contain at least:
+
+```text
+BOOTSTRAP_ADMIN_USER=admin
+BOOTSTRAP_ADMIN_PASSWORD=replace-with-a-strong-password
+```
+
+Do not publish plaintext HTTP with `-p 3000:3000`; put an HTTPS reverse proxy in front.
 
 Add `--build-arg INSTALL_DARKTABLE=true` if you need `darktable-cli`. Verify HDR support with:
 
@@ -223,6 +231,14 @@ Keep `BOOTSTRAP_ADMIN_PASSWORD` in an `EnvironmentFile` with restrictive permiss
 
 ## Upgrade
 
+This security release changes several behaviors:
+
+- At startup `dist/data` is tightened to `0700` and credential files to `0600`; the service user must own the directory.
+- New registrations, password changes, and admin resets require at least 8 characters. Existing users can still sign in with their current password.
+- The reverse proxy must preserve `Host` and overwrite `X-Forwarded-Proto` / `X-Forwarded-For` before enabling `TRUST_PROXY=1`.
+- HTML/SVG/XML files in WebDAV are returned as attachments under a sandbox CSP instead of being executed by the browser.
+- Deleting a member moves the original data to `dist/data/.deleted/` and revokes album and WebDAV shares.
+
 ```bash
 sudo systemctl stop lumeno
 
@@ -276,7 +292,7 @@ server {
     location / {
         proxy_pass http://127.0.0.1:3000;
         proxy_http_version 1.1;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_request_buffering off;
@@ -292,7 +308,7 @@ photos.example.com {
 }
 ```
 
-Set `TRUST_PROXY=1` **only** when the proxy overwrites `X-Forwarded-Proto`; otherwise a client could spoof it. WebDAV is served at `/dav/` on the same host and uses the same session/HTTPS policy.
+Set `TRUST_PROXY=1` **only** when the proxy overwrites `X-Forwarded-Proto` and `X-Forwarded-For`; otherwise a client could spoof them. WebDAV is served at `/dav/` on the same host and uses the same session/HTTPS policy.
 
 ## Configuration
 
@@ -301,7 +317,7 @@ Set `TRUST_PROXY=1` **only** when the proxy overwrites `X-Forwarded-Proto`; othe
 | `LISTEN_ADDR` | HTTP listen address passed to `TcpListener::bind` | `[::]:3000` |
 | `BOOTSTRAP_ADMIN_USER` | Administrator username created on first start | `admin` |
 | `BOOTSTRAP_ADMIN_PASSWORD` | Administrator password on first start | Random password printed once |
-| `TRUST_PROXY` | Trust the proxy’s `X-Forwarded-Proto` for HTTPS cookie decisions | Off |
+| `TRUST_PROXY` | Trust the proxy’s `X-Forwarded-Proto` and `X-Forwarded-For` | Off |
 | `LUMENO_AI_DEVICE` | Local AI device: `auto`, `cpu`, `gpu`, `cuda`, `metal`, or `vulkan` | `auto` |
 | `AI_REMOTE_TOKEN` | Bearer token for the remote AI provider; read only from the environment | Unset |
 
@@ -362,7 +378,7 @@ dist/resources/     frontend build output (ignored by git)
 ## Security
 
 - Serve Lumeno over HTTPS. The session cookie is `HttpOnly`, `SameSite=Strict`, and only marked `Secure` on a verified HTTPS connection.
-- Keep `dist/data/` readable only by the service user. It contains sessions, password hashes, the HMAC key, and private photos.
+- Keep `dist/data/` readable only by the service user (prefer `0700`). It contains sessions, password hashes, the HMAC key, and private photos; `hmac_key.bin`, `users.json`, and `sessions.json` should be `0600`.
 - Share albums through album permissions or WebDAV; do not expose the whole library to another account.
 - Never commit `.env` files, `dist/data/`, or model weights. Use a secret manager or a protected `EnvironmentFile`.
 - Report security issues privately once the repository is public; do not open a public issue with exploit details.

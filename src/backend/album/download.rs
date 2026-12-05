@@ -1068,7 +1068,7 @@ pub async fn api_albums_export_batch(
         )));
     };
     let quality = payload.quality.unwrap_or(95).clamp(1, 100);
-    let max_width = payload.max_width.unwrap_or(0);
+    let max_width = payload.max_width.unwrap_or(0).min(16_384);
     // Same default as the single-photo export: XMP grading is opt-in.
     let apply_xmp = payload.apply_xmp.unwrap_or(DEFAULT_APPLY_XMP);
     let apply_grade = payload.apply_grade.unwrap_or(false);

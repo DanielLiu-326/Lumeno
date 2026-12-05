@@ -628,6 +628,12 @@ async fn grade_writable(
     let Some(owner) = owner.filter(|name| *name != username) else {
         return Ok(true);
     };
+    let Some(owner) = crate::backend::identity::Owner::new(owner) else {
+        return Ok(false);
+    };
+    if !cfg.user_manager.user_exists(owner.as_str()).await {
+        return Ok(false);
+    }
     let path = path.trim_start_matches('/');
     let Some(album) = path
         .strip_prefix("albums/")
@@ -636,7 +642,7 @@ async fn grade_writable(
     else {
         return Ok(false);
     };
-    let album_dir = albums_root(&cfg.user_root_path(owner)).join(album);
+    let album_dir = albums_root(&cfg.user_root_path(owner.as_str())).join(album);
     let meta = read_album_meta(&album_dir).await;
     Ok(meta
         .shares
@@ -1005,6 +1011,7 @@ pub async fn render_grade_export(
     quality: u32,
     max_width: u32,
 ) -> Result<Vec<u8>, AppError> {
+    let max_width = max_width.min(16_384);
     let raw = format_from_path(source)
         .ok()
         .is_some_and(|format| format.is_camera_raw());

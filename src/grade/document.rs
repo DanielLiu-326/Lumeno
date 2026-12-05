@@ -513,8 +513,11 @@ mod tests {
         let doc = default_document(false);
         let dirty = affected(&doc, "crop");
         assert!(dirty.contains("crop"));
-        assert!(dirty.contains("sigmoid"));
         assert!(dirty.contains("export"));
+        // Geometry runs after the tone/color chain; a crop edit must not dirty
+        // sigmoid, LUT, or any upstream node.
+        assert!(!dirty.contains("sigmoid"));
+        assert!(!dirty.contains("lut"));
         assert!(!dirty.contains("exposure"));
         assert!(!dirty.contains("input"));
     }

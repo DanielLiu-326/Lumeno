@@ -7,7 +7,7 @@ use serde_json::Value;
 use std::collections::HashSet;
 use std::io::BufReader;
 use std::path::{Path as FsPath, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 use std::u8;
 use uuid::Uuid;
 
@@ -25,6 +25,11 @@ use super::media::{
 use super::types::*;
 
 // ── Album helpers ────────────────────────────────────────────────────────────
+
+/// Serializes album metadata read-modify-write operations. Share revocation
+/// must not be raced by a concurrent write-share update.
+pub(crate) static ALBUM_META_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+    LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 pub(crate) fn album_meta_path(album_dir: &FsPath) -> PathBuf {
     album_dir.join("album_meta.json")

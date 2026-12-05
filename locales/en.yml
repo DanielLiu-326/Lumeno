@@ -60,6 +60,7 @@ error:
   storage_cleanup_partial: "{count} cache file(s) could not be removed"
   argon2_failed: "Password hashing failed"
   password_required: "Current password and new password are required"
+  password_too_short: "Password must be between 8 and 256 characters"
   invalid_current_password: "Current password is incorrect"
   registration_disabled: "Registration is disabled"
   admin_only_settings: "Only administrators can modify app settings"

@@ -384,7 +384,7 @@ mod tests {
     fn nikon_nef_tiff_magic_resolves_as_nef() {
         let mut bytes = vec![0_u8; 256];
         bytes[..4].copy_from_slice(b"II*\0");
-        bytes[32..48].copy_from_slice(b"NIKON CORPORATION");
+        bytes[32..49].copy_from_slice(b"NIKON CORPORATION");
         assert_eq!(detect_format_from_bytes(&bytes), ImageFormat::Nef);
     }
 

@@ -92,6 +92,7 @@ COPY --from=builder /src/target/release/lumeno /app/lumeno
 COPY --from=builder /src/dist/resources /app/dist/resources
 RUN mkdir -p /app/dist/data \
     && chown -R lumeno:lumeno /app \
+    && chmod 0700 /app/dist/data \
     && chmod 0755 /app/lumeno
 
 USER lumeno

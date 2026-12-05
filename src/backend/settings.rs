@@ -7,11 +7,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex as StdMutex};
+use std::sync::{Arc, LazyLock, Mutex as StdMutex};
 use tokio::sync::Mutex;
 use uuid::Uuid;
 
 use super::accent::normalize_accent;
+use super::album::helpers::{
+    albums_root, is_user_visible_album_dir, read_album_meta, sanitize_album_name, write_album_meta,
+};
 use super::auth::Role;
 use super::common::{AppError, AppState, RateLimiter, Token, create_response};
 use super::constants::{USER_AVATAR_SIZE, USER_WALLPAPER_MAX_EDGE};
@@ -583,22 +586,53 @@ pub struct UpdatePasswordPayload {
 pub async fn api_password_update(
     locale: RequestLocale,
     token: Token,
+    headers: axum::http::HeaderMap,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Extension(rate_limiter): Extension<RateLimiter>,
     Extension(cfg): Extension<Arc<AppState>>,
     Json(payload): Json<UpdatePasswordPayload>,
 ) -> Result<Json<Value>, AppError> {
-    rate_limiter.check_for(addr.ip(), locale.as_str()).await?;
     let Some(username) = cfg.get_username(&token).await else {
         return Err(AppError::unauthorized(locale.as_str()));
     };
+    let client_ip = RateLimiter::client_ip(&headers, addr, cfg.trust_proxy_headers);
+    rate_limiter
+        .check_for_key(client_ip, &format!("password:{username}"), locale.as_str())
+        .await?;
+    let result = update_password_inner(&locale, &token, &cfg, &payload).await;
+    if result.is_err() {
+        rate_limiter
+            .record_failure_for(client_ip, &format!("password:{username}"))
+            .await;
+    }
+    result
+}
 
+async fn update_password_inner(
+    locale: &RequestLocale,
+    token: &Token,
+    cfg: &Arc<AppState>,
+    payload: &UpdatePasswordPayload,
+) -> Result<Json<Value>, AppError> {
+    let Some(username) = cfg.get_username(token).await else {
+        return Err(AppError::unauthorized(locale.as_str()));
+    };
+
+    if !super::auth::password_is_acceptable(&payload.new_password) {
+        return Err(AppError::BadRequest(tr(
+            locale.as_str(),
+            "error.password_too_short",
+        )));
+    }
     let current_password = cfg.prehash_passphrase(&payload.current_password);
     let new_password = cfg.prehash_passphrase(&payload.new_password);
 
     cfg.user_manager
         .update_passphrase(&username, &current_password, &new_password, locale.as_str())
         .await?;
+    cfg.session_manager
+        .remove_other_sessions_for_user(&username, token.0.as_str())
+        .await;
 
     let message = tr(locale.as_str(), "response.password_updated");
     Ok(create_response(true, &message, 0, None))
@@ -755,6 +789,12 @@ pub async fn api_admin_users_delete(
     let avatar = cfg.user_manager.get_avatar(&target).await;
     let wallpaper = cfg.user_manager.get_wallpaper(&target).await;
 
+    // Revoke every reference before the account disappears. Quarantine keeps
+    // the originals recoverable by an operator but outside the user namespace.
+    remove_album_shares_for_user(&cfg, &target).await?;
+    remove_webdav_shares_for_user(&cfg, &target).await?;
+    quarantine_user_data(&cfg, &target).await?;
+
     cfg.user_manager.delete_user(&target).await;
     cfg.session_manager.remove_sessions_for_user(&target).await;
 
@@ -812,6 +852,12 @@ pub async fn api_admin_reset_password(
         )));
     }
 
+    if !super::auth::password_is_acceptable(&payload.new_password) {
+        return Err(AppError::BadRequest(tr(
+            locale.as_str(),
+            "error.password_too_short",
+        )));
+    }
     let new_password = cfg.prehash_passphrase(&payload.new_password);
     cfg.user_manager
         .reset_passphrase(&target, &new_password, locale.as_str())
@@ -1136,6 +1182,133 @@ pub struct WebdavShare {
     pub anonymous: bool,
 }
 
+static WEBDAV_SHARES_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+
+/// Remove a deleted account from every album's share list. The data root is
+/// quarantined separately; this closes re-registration and stale-permission
+/// windows before the account record disappears.
+async fn remove_album_shares_for_user(cfg: &AppState, username: &str) -> Result<(), AppError> {
+    let _guard = crate::backend::album::helpers::ALBUM_META_LOCK.lock().await;
+    for owner in cfg.user_manager.list_usernames().await {
+        if owner == username {
+            continue;
+        }
+        let root = cfg.data_path.join(&owner);
+        let albums = albums_root(&root);
+        let Ok(mut entries) = tokio::fs::read_dir(&albums).await else {
+            continue;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let is_dir = entry
+                .file_type()
+                .await
+                .map(|kind| kind.is_dir())
+                .unwrap_or(false);
+            if !is_dir {
+                continue;
+            }
+            let dir_name = entry.file_name().to_string_lossy().to_string();
+            if !is_user_visible_album_dir(&dir_name) || sanitize_album_name(&dir_name).is_none() {
+                continue;
+            }
+            let album_dir = entry.path();
+            let mut meta = read_album_meta(album_dir.as_path()).await;
+            let before = meta.shares.len();
+            meta.shares.retain(|share| share.username != username);
+            if meta.shares.len() != before {
+                write_album_meta(album_dir.as_path(), &meta).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Move a deleted account's home under `data/.deleted/` instead of deleting
+/// originals. The app no longer treats it as a user home, so the same username
+/// cannot recover it by registering again.
+async fn quarantine_user_data(cfg: &AppState, username: &str) -> Result<(), AppError> {
+    let root = cfg.data_path.join(username);
+    if !tokio::fs::try_exists(&root).await.unwrap_or(false) {
+        return Ok(());
+    }
+    let trash = cfg.data_path.join(".deleted");
+    tokio::fs::create_dir_all(&trash)
+        .await
+        .map_err(|error| AppError::Unknown(format!("create deleted-user quarantine: {error}")))?;
+    let target = trash.join(format!("{username}-{}", Uuid::new_v4()));
+    tokio::fs::rename(&root, &target)
+        .await
+        .map_err(|error| AppError::Unknown(format!("quarantine deleted user data: {error}")))?;
+    Ok(())
+}
+
+/// Remove album grants for usernames that no longer exist. This is the
+/// startup counterpart to the deletion cleanup and also repairs shares left by
+/// older releases.
+pub(crate) async fn purge_orphaned_album_shares(cfg: &AppState) -> Result<(), AppError> {
+    let active: std::collections::HashSet<String> = cfg
+        .user_manager
+        .list_usernames()
+        .await
+        .into_iter()
+        .collect();
+    let _guard = crate::backend::album::helpers::ALBUM_META_LOCK.lock().await;
+    for owner in &active {
+        let albums = albums_root(&cfg.data_path.join(owner));
+        let Ok(mut entries) = tokio::fs::read_dir(&albums).await else {
+            continue;
+        };
+        while let Ok(Some(entry)) = entries.next_entry().await {
+            let is_dir = entry
+                .file_type()
+                .await
+                .map(|kind| kind.is_dir())
+                .unwrap_or(false);
+            if !is_dir {
+                continue;
+            }
+            let dir_name = entry.file_name().to_string_lossy().to_string();
+            if !is_user_visible_album_dir(&dir_name) || sanitize_album_name(&dir_name).is_none() {
+                continue;
+            }
+            let album_dir = entry.path();
+            let mut meta = read_album_meta(album_dir.as_path()).await;
+            let before = meta.shares.len();
+            meta.shares.retain(|share| active.contains(&share.username));
+            if meta.shares.len() != before {
+                write_album_meta(album_dir.as_path(), &meta).await?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Drop WebDAV grants whose owner no longer exists. Older versions kept these
+/// after member deletion; an anonymous grant would otherwise remain readable
+/// forever at its original URL.
+pub(crate) async fn purge_orphaned_webdav_shares(cfg: &AppState) -> Result<(), AppError> {
+    let _guard = WEBDAV_SHARES_LOCK.lock().await;
+    let users = cfg.user_manager.list_usernames().await;
+    let mut shares = load_webdav_shares(&cfg.data_path).await;
+    let before = shares.len();
+    shares.retain(|share| users.iter().any(|user| user == &share.username));
+    if shares.len() != before {
+        save_webdav_shares(&cfg.data_path, &shares).await?;
+    }
+    Ok(())
+}
+
+async fn remove_webdav_shares_for_user(cfg: &AppState, username: &str) -> Result<(), AppError> {
+    let _guard = WEBDAV_SHARES_LOCK.lock().await;
+    let mut shares = load_webdav_shares(&cfg.data_path).await;
+    let before = shares.len();
+    shares.retain(|share| share.username != username);
+    if shares.len() != before {
+        save_webdav_shares(&cfg.data_path, &shares).await?;
+    }
+    Ok(())
+}
+
 fn webdav_shares_path(data_path: &std::path::Path) -> PathBuf {
     data_path.join("webdav_shares.json")
 }
@@ -1157,11 +1330,14 @@ async fn save_webdav_shares(
     shares: &[WebdavShare],
 ) -> Result<(), AppError> {
     let json_path = webdav_shares_path(data_path);
-    let content = serde_json::to_string_pretty(shares)
+    let content = serde_json::to_vec_pretty(shares)
         .map_err(|e| AppError::Unknown(format!("serialize webdav shares: {e}")))?;
-    tokio::fs::write(&json_path, content)
-        .await
-        .map_err(|e| AppError::Unknown(format!("write webdav shares json: {e}")))?;
+    tokio::task::spawn_blocking(move || {
+        crate::backend::common::write_file_atomic(&json_path, &content)
+    })
+    .await
+    .map_err(|e| AppError::Unknown(format!("webdav shares task failed: {e}")))?
+    .map_err(|e| AppError::Unknown(format!("write webdav shares json: {e}")))?;
     Ok(())
 }
 
@@ -1232,6 +1408,7 @@ pub async fn api_webdav_shares_update(
         )));
     }
 
+    let _guard = WEBDAV_SHARES_LOCK.lock().await;
     let mut shares = load_webdav_shares(&cfg.data_path).await;
 
     match payload.action.as_str() {
@@ -1376,7 +1553,8 @@ pub async fn api_webdav_handler(
     // spray guesses (argon2 is deliberately expensive).
     let authenticated = match &credentials {
         Some((user, pass)) => {
-            if rate_limiter.is_limited(addr.ip()).await {
+            let client_ip = RateLimiter::client_ip(req.headers(), addr, cfg.trust_proxy_headers);
+            if rate_limiter.is_limited_for(client_ip, target_user).await {
                 return too_many();
             }
             // A wrong username fails without touching argon2 but still counts, so
@@ -1388,7 +1566,11 @@ pub async fn api_webdav_handler(
                 false
             };
             if !ok {
-                rate_limiter.record_failure(addr.ip()).await;
+                let client_ip =
+                    RateLimiter::client_ip(req.headers(), addr, cfg.trust_proxy_headers);
+                rate_limiter
+                    .record_failure_for(client_ip, target_user)
+                    .await;
             }
             ok
         }

@@ -503,6 +503,15 @@ fn resolves_inside(base: &std::path::Path, path: &std::path::Path) -> bool {
     };
     let mut probe = path;
     loop {
+        // A dangling symlink is still a link. `canonicalize` returns NotFound
+        // and would otherwise let the walk fall back to a trusted parent.
+        if let Ok(meta) = probe.symlink_metadata()
+            && meta.file_type().is_symlink()
+        {
+            return probe
+                .canonicalize()
+                .is_ok_and(|real| real.starts_with(&base_real));
+        }
         match probe.canonicalize() {
             Ok(real) => return real.starts_with(&base_real),
             Err(error)
@@ -528,6 +537,8 @@ fn resolves_inside(base: &std::path::Path, path: &std::path::Path) -> bool {
 /// JSON that the next start would parse as empty.
 pub fn write_file_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
+    #[cfg(unix)]
+    use std::os::unix::fs::OpenOptionsExt;
 
     let parent = path.parent().unwrap_or_else(|| std::path::Path::new("."));
     std::fs::create_dir_all(parent)?;
@@ -537,7 +548,19 @@ pub fn write_file_atomic(path: &std::path::Path, data: &[u8]) -> std::io::Result
         .unwrap_or_else(|| "file".to_string());
     let temp = parent.join(format!(".{name}.{}.tmp", uuid::Uuid::new_v4()));
     let result = (|| {
-        let mut file = std::fs::File::create(&temp)?;
+        #[cfg(unix)]
+        let mut options = {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true).mode(0o600);
+            options
+        };
+        #[cfg(not(unix))]
+        let mut options = {
+            let mut options = std::fs::OpenOptions::new();
+            options.write(true).create_new(true);
+            options
+        };
+        let mut file = options.open(&temp)?;
         file.write_all(data)?;
         file.sync_all()?;
         std::fs::rename(&temp, path)?;
@@ -597,7 +620,7 @@ const RATE_LIMIT_MAX_ATTEMPTS: usize = 10;
 
 #[derive(Clone)]
 pub struct RateLimiter {
-    attempts: Arc<Mutex<HashMap<net::IpAddr, Vec<Instant>>>>,
+    attempts: Arc<Mutex<HashMap<(net::IpAddr, String), Vec<Instant>>>>,
 }
 
 impl RateLimiter {
@@ -610,40 +633,82 @@ impl RateLimiter {
     /// Whether this address already used up its attempts in the window.
     /// Does not record anything, so a successful request can be let through.
     pub async fn is_limited(&self, addr: net::IpAddr) -> bool {
+        self.is_limited_for(addr, "").await
+    }
+
+    pub async fn is_limited_for(&self, addr: net::IpAddr, scope: &str) -> bool {
         let mut map = self.attempts.lock().await;
         let now = Instant::now();
         let window = std::time::Duration::from_secs(RATE_LIMIT_WINDOW_SECS);
-        // Prune stale entries for all IPs to prevent unbounded map growth.
+        // Prune stale entries for all keys to prevent unbounded map growth.
         map.retain(|_, times| {
             times.retain(|t| now.duration_since(*t) < window);
             !times.is_empty()
         });
-        map.get(&addr)
+        map.get(&(addr, scope.to_owned()))
             .is_some_and(|entries| entries.len() >= RATE_LIMIT_MAX_ATTEMPTS)
     }
 
-    /// Record one failed attempt. Callers record only failures, so a client that
-    /// keeps authenticating correctly is never throttled.
     pub async fn record_failure(&self, addr: net::IpAddr) {
+        self.record_failure_for(addr, "").await;
+    }
+
+    pub async fn record_failure_for(&self, addr: net::IpAddr, scope: &str) {
         let mut map = self.attempts.lock().await;
-        map.entry(addr).or_default().push(Instant::now());
+        map.entry((addr, scope.to_owned()))
+            .or_default()
+            .push(Instant::now());
     }
 
-    /// Record one attempt and answer the shared localized refusal once the
-    /// window is exhausted. Every password endpoint goes through this.
+    /// Check without recording; callers record only failed credentials. This
+    /// keeps a successful login from consuming the brute-force budget.
     pub async fn check_for(&self, addr: net::IpAddr, locale: &str) -> Result<(), AppError> {
-        if self.check(addr).await {
-            return Ok(());
-        }
-        Err(AppError::BadRequest(tr(locale, "error.rate_limited")))
+        self.check_for_key(addr, "", locale).await
     }
 
-    pub async fn check(&self, addr: net::IpAddr) -> bool {
-        if self.is_limited(addr).await {
-            return false;
+    pub async fn check_for_key(
+        &self,
+        addr: net::IpAddr,
+        scope: &str,
+        locale: &str,
+    ) -> Result<(), AppError> {
+        if self.is_limited_for(addr, scope).await {
+            return Err(AppError::BadRequest(tr(locale, "error.rate_limited")));
         }
-        self.record_failure(addr).await;
-        true
+        Ok(())
+    }
+
+    /// Trusted reverse proxies may report the client in `X-Forwarded-For`.
+    /// Only read it when TRUST_PROXY is enabled; otherwise the socket address is
+    /// the only value a client cannot forge.
+    pub fn client_ip(headers: &HeaderMap, peer: net::SocketAddr, trust_proxy: bool) -> net::IpAddr {
+        if trust_proxy
+            && let Some(value) = headers
+                .get("x-forwarded-for")
+                .and_then(|value| value.to_str().ok())
+            && let Some(ip) = value
+                .split(',')
+                .next()
+                .and_then(|part| part.trim().parse::<net::IpAddr>().ok())
+        {
+            return normalize_rate_limit_ip(ip);
+        }
+        normalize_rate_limit_ip(peer.ip())
+    }
+}
+
+/// Group IPv6 clients by /64 so rotating a single host address does not reset
+/// the login budget. IPv4 stays exact.
+fn normalize_rate_limit_ip(ip: net::IpAddr) -> net::IpAddr {
+    match ip {
+        net::IpAddr::V6(v6) => {
+            let mut octets = v6.octets();
+            for byte in &mut octets[8..] {
+                *byte = 0;
+            }
+            net::IpAddr::V6(net::Ipv6Addr::from(octets))
+        }
+        other => other,
     }
 }
 
@@ -653,18 +718,104 @@ pub async fn security_headers(
     req: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
+    let path = req.uri().path().to_owned();
+    let method = req.method().as_str().to_owned();
+    let unsafe_api =
+        path.starts_with("/api/") && matches!(method.as_str(), "POST" | "PUT" | "PATCH" | "DELETE");
+    if unsafe_api && !same_origin_request(req.headers()) {
+        let mut resp = (
+            StatusCode::FORBIDDEN,
+            Json(json!({
+                "success": false,
+                "message": "cross-origin request refused",
+                "code": 11,
+                "data": null,
+            })),
+        )
+            .into_response();
+        apply_security_headers(&mut resp, &path, &method);
+        return resp;
+    }
     let mut resp = next.run(req).await;
+    apply_security_headers(&mut resp, &path, &method);
+    resp
+}
+
+/// Browser state-changing requests must be same-origin. Requests without
+/// browser fetch metadata (native clients, CLI) keep working; a browser that
+/// does send `Sec-Fetch-Site` or `Origin` cannot use a sibling subdomain or a
+/// third-party page to drive the cookie-authenticated API.
+fn same_origin_request(headers: &HeaderMap) -> bool {
+    if let Some(site) = headers.get("sec-fetch-site").and_then(|v| v.to_str().ok())
+        && !site.eq_ignore_ascii_case("same-origin")
+    {
+        return false;
+    }
+    let Some(origin) = headers.get("origin").and_then(|v| v.to_str().ok()) else {
+        return true;
+    };
+    let Some(origin_host) = origin_authority(origin) else {
+        return false;
+    };
+    headers
+        .get("host")
+        .and_then(|v| v.to_str().ok())
+        .is_some_and(|host| origin_host.eq_ignore_ascii_case(host))
+}
+
+fn origin_authority(origin: &str) -> Option<&str> {
+    let rest = origin
+        .strip_prefix("https://")
+        .or_else(|| origin.strip_prefix("http://"))?;
+    let authority = rest.split('/').next()?.split('?').next()?;
+    (!authority.is_empty()).then_some(authority)
+}
+
+fn apply_security_headers(resp: &mut Response, path: &str, method: &str) {
     let headers = resp.headers_mut();
     headers.insert(
         "X-Content-Type-Options",
         HeaderValue::from_static("nosniff"),
     );
     headers.insert("X-Frame-Options", HeaderValue::from_static("DENY"));
+    let dav = path.starts_with("/dav/");
+    if dav {
+        headers.insert(
+            "Content-Security-Policy",
+            HeaderValue::from_static(
+                "sandbox; default-src 'none'; script-src 'none'; style-src 'none'; img-src 'none'; media-src 'none'; connect-src 'none'; frame-ancestors 'none'; base-uri 'none'; form-action 'none'",
+            ),
+        );
+        if matches!(method, "GET" | "HEAD") {
+            let active = headers
+                .get("content-type")
+                .and_then(|value| value.to_str().ok())
+                .is_some_and(|value| {
+                    let value = value.to_ascii_lowercase();
+                    value.starts_with("text/html")
+                        || value.starts_with("application/xhtml")
+                        || value.starts_with("image/svg")
+                        || value.starts_with("application/xml")
+                        || value.starts_with("text/xml")
+                });
+            if active {
+                headers.insert(
+                    "Content-Disposition",
+                    HeaderValue::from_static("attachment"),
+                );
+            }
+        }
+    } else {
+        headers.insert(
+            "Content-Security-Policy",
+            HeaderValue::from_static(
+                "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'self'; form-action 'self'; frame-ancestors 'none'",
+            ),
+        );
+    }
     headers.insert(
-        "Content-Security-Policy",
-        HeaderValue::from_static(
-            "default-src 'self'; img-src 'self' data: blob:; style-src 'self' 'unsafe-inline'; script-src 'self'; connect-src 'self'",
-        ),
+        "Strict-Transport-Security",
+        HeaderValue::from_static("max-age=31536000"),
     );
     headers.insert(
         "Referrer-Policy",
@@ -674,7 +825,15 @@ pub async fn security_headers(
         "Permissions-Policy",
         HeaderValue::from_static("camera=(), microphone=(), geolocation=()"),
     );
-    resp
+    if path.starts_with("/api/") && !headers.contains_key("cache-control") {
+        headers.insert(
+            "Cache-Control",
+            HeaderValue::from_static("private, no-store"),
+        );
+    }
+    headers
+        .entry("vary")
+        .or_insert_with(|| HeaderValue::from_static("Cookie, Accept-Language"));
 }
 
 // ── Cache GC ─────────────────────────────────────────────────────────────────
@@ -924,6 +1083,63 @@ mod cache_gc_tests {
 }
 
 #[cfg(test)]
+mod security_header_tests {
+    use super::{apply_security_headers, same_origin_request};
+    use axum::body::Body;
+    use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
+    use axum::response::IntoResponse;
+
+    fn request_headers(origin: &str, host: &str, fetch_site: &str) -> HeaderMap {
+        let mut headers = HeaderMap::new();
+        headers.insert("host", HeaderValue::from_str(host).unwrap());
+        headers.insert("origin", HeaderValue::from_str(origin).unwrap());
+        headers.insert("sec-fetch-site", HeaderValue::from_str(fetch_site).unwrap());
+        headers
+    }
+
+    #[test]
+    fn accepts_same_origin_and_rejects_sibling_or_cross_site() {
+        assert!(same_origin_request(&request_headers(
+            "https://photos.example.com",
+            "photos.example.com",
+            "same-origin"
+        )));
+        assert!(!same_origin_request(&request_headers(
+            "https://evil.example.com",
+            "photos.example.com",
+            "same-site"
+        )));
+        assert!(!same_origin_request(&request_headers(
+            "https://evil.example.com",
+            "photos.example.com",
+            "cross-site"
+        )));
+    }
+
+    #[test]
+    fn webdav_html_is_sandboxed_and_attachment() {
+        let mut response = (
+            StatusCode::OK,
+            [(header::CONTENT_TYPE, HeaderValue::from_static("text/html"))],
+            Body::from("<script>alert(1)</script>"),
+        )
+            .into_response();
+        apply_security_headers(&mut response, "/dav/alice/share/evil.html", "GET");
+        assert_eq!(
+            response.headers().get("content-disposition").unwrap(),
+            "attachment"
+        );
+        let csp = response
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert!(csp.starts_with("sandbox"));
+        assert!(csp.contains("script-src 'none'"));
+    }
+}
+
 mod path_tests {
     use super::into_host_path_safely;
     use std::path::{Path, PathBuf};
@@ -1027,6 +1243,8 @@ mod rate_limit_tests {
         }
         assert!(limiter.is_limited(addr).await);
 
+        // A different account scope on the same address is independent.
+        assert!(!limiter.is_limited_for(addr, "other-user").await);
         // The same address stays limited for the window; another one is unaffected.
         assert!(!limiter.is_limited("10.0.0.8".parse().unwrap()).await);
     }

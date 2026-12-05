@@ -124,11 +124,20 @@ cargo +nightly run
 
 ```bash
 docker build --platform linux/amd64 -t lumeno:local .
-docker run -d --name lumeno -p 3000:3000 \
+docker run -d --name lumeno -p 127.0.0.1:3000:3000 \
   -v lumeno-data:/app/dist/data \
-  -e BOOTSTRAP_ADMIN_USER=admin \
-  -e BOOTSTRAP_ADMIN_PASSWORD='replace-with-a-strong-password' \
+  --env-file lumeno.env \
   lumeno:local
+```
+
+`lumeno.env` 权限应为 `0600`，首次启动至少包含：
+
+```text
+BOOTSTRAP_ADMIN_USER=admin
+BOOTSTRAP_ADMIN_PASSWORD=replace-with-a-strong-password
+```
+
+不要用 `-p 3000:3000` 直接把明文 HTTP 暴露到公网；请在前面放 HTTPS 反向代理。
 ```
 
 需要 `darktable-cli` 时增加 `--build-arg INSTALL_DARKTABLE=true`。验证 HDR：
@@ -223,6 +232,14 @@ WantedBy=multi-user.target
 
 ## 升级
 
+本次安全版本有几项行为变化：
+
+- 启动时会把 `dist/data` 收紧到 `0700`，密钥和账户文件收紧到 `0600`；服务用户必须拥有该目录。
+- 新注册、改密和管理员重置的密码最少 8 个字符；已有用户仍可用原密码登录。
+- 反向代理必须保留 `Host`，并覆盖 `X-Forwarded-Proto` / `X-Forwarded-For` 后再开 `TRUST_PROXY=1`。
+- WebDAV 中的 HTML/SVG/XML 现在以附件下载并在沙箱 CSP 下返回，浏览器不再直接执行。
+- 删除成员会把原数据移到 `dist/data/.deleted/`，并撤销相册分享和 WebDAV 分享。
+
 ```bash
 sudo systemctl stop lumeno
 
@@ -276,7 +293,7 @@ server {
     location / {
         proxy_pass http://127.0.0.1:3000;
         proxy_http_version 1.1;
-        proxy_set_header Host $host;
+        proxy_set_header Host $http_host;
         proxy_set_header X-Forwarded-Proto $scheme;
         proxy_set_header X-Forwarded-For $proxy_add_x_forwarded_for;
         proxy_request_buffering off;
@@ -292,7 +309,7 @@ photos.example.com {
 }
 ```
 
-只有在反向代理会覆盖 `X-Forwarded-Proto` 时才设置 `TRUST_PROXY=1`，否则客户端可以伪造。WebDAV 在同一主机的 `/dav/` 下，使用同一套会话和 HTTPS 策略。
+只有在反向代理会覆盖 `X-Forwarded-Proto` 和 `X-Forwarded-For` 时才设置 `TRUST_PROXY=1`，否则客户端可以伪造。WebDAV 在同一主机的 `/dav/` 下，使用同一套会话和 HTTPS 策略。
 
 ## 配置
 
@@ -301,7 +318,7 @@ photos.example.com {
 | `LISTEN_ADDR` | 传给 `TcpListener::bind` 的 HTTP 监听地址 | `[::]:3000` |
 | `BOOTSTRAP_ADMIN_USER` | 首次启动创建的管理员用户名 | `admin` |
 | `BOOTSTRAP_ADMIN_PASSWORD` | 首次启动的管理员密码 | 随机生成并只打印一次 |
-| `TRUST_PROXY` | 信任代理的 `X-Forwarded-Proto`，用于 HTTPS Cookie 判断 | 关闭 |
+| `TRUST_PROXY` | 信任代理的 `X-Forwarded-Proto` 和 `X-Forwarded-For` | 关闭 |
 | `LUMENO_AI_DEVICE` | 本地 AI 设备：`auto`、`cpu`、`gpu`、`cuda`、`metal`、`vulkan` | `auto` |
 | `AI_REMOTE_TOKEN` | 远程 AI provider 的 Bearer token，只从环境变量读取 | 未设置 |
 
@@ -360,7 +377,7 @@ dist/resources/     前端构建产物（git 忽略）
 ## 安全
 
 - 用 HTTPS 暴露 Lumeno。会话 Cookie 是 `HttpOnly`、`SameSite=Strict`，只有确认 HTTPS 时才加 `Secure`。
-- `dist/data/` 只让服务用户可读。里面有会话、口令哈希、HMAC 密钥和私人照片。
+- `dist/data/` 只让服务用户可读（建议 `0700`）。里面有会话、口令哈希、HMAC 密钥和私人照片；`hmac_key.bin`、`users.json`、`sessions.json` 应为 `0600`。
 - 相册通过相册权限或 WebDAV 分享，不要把整个图库交给另一个账号。
 - 不要把 `.env`、`dist/data/` 或模型权重提交到版本库；用密钥管理或权限受限的 `EnvironmentFile`。
 - 仓库公开后，安全问题请私下报告，不要在公开 issue 里贴利用细节。

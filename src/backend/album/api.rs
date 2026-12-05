@@ -150,6 +150,7 @@ pub async fn api_albums_update(
     let Some((username, root_path)) = cfg.get_session_and_root(&token).await else {
         return Err(AppError::unauthorized(locale.as_str()));
     };
+    let _meta_guard = super::helpers::ALBUM_META_LOCK.lock().await;
     let resolved = resolve_album_access(
         &cfg,
         &username,
@@ -302,6 +303,7 @@ pub async fn api_albums_delete(
     let Some((username, root_path)) = cfg.get_session_and_root(&token).await else {
         return Err(AppError::unauthorized(locale.as_str()));
     };
+    let _meta_guard = super::helpers::ALBUM_META_LOCK.lock().await;
     let Some(dir_name) = sanitize_album_name(&payload.dir_name) else {
         return Err(AppError::BadRequest(tr(
             locale.as_str(),
@@ -1517,6 +1519,12 @@ pub async fn api_albums_rebuild_index(
 
     let resolved =
         resolve_album_access(&cfg, &username, &user_root, &payload.album, locale.as_str()).await?;
+    if !resolved.can_write {
+        return Err(AppError::Forbidden(tr(
+            locale.as_str(),
+            "error.no_write_permission_album",
+        )));
+    }
 
     let (task_id, created) = super::workflow::queue_rebuild_workflow(
         cfg.clone(),
@@ -1784,6 +1792,12 @@ pub async fn verify_shared_photo_access(
     path: &str,
     locale: &str,
 ) -> Result<(), AppError> {
+    let Some(owner) = Owner::new(owner) else {
+        return Err(AppError::Forbidden(tr(locale, "error.album_access_denied")));
+    };
+    if !cfg.user_manager.user_exists(owner.as_str()).await {
+        return Err(AppError::Forbidden(tr(locale, "error.album_access_denied")));
+    }
     // Callers pass the decoded path from `Path`/JSON; decoding again would
     // misread a literal `%` in a filename.
     let path = path.trim_start_matches('/');
@@ -1794,7 +1808,7 @@ pub async fn verify_shared_photo_access(
     else {
         return Err(AppError::Forbidden(tr(locale, "error.invalid_shared_path")));
     };
-    let owner_root = cfg.user_root_path(owner);
+    let owner_root = cfg.user_root_path(owner.as_str());
     let album_dir = albums_root(&owner_root).join(&album_name);
     if !album_dir.exists() {
         return Err(AppError::NotFound(trf(
@@ -1845,10 +1859,16 @@ pub(crate) async fn resolve_album_access(
     // Try "owner/album_name" format for shared albums
     if let Some((owner, album_name)) = album_input.split_once('/') {
         if owner != username {
+            let Some(owner) = Owner::new(owner) else {
+                return Err(AppError::Forbidden(tr(locale, "error.album_access_denied")));
+            };
+            if !cfg.user_manager.user_exists(owner.as_str()).await {
+                return Err(AppError::Forbidden(tr(locale, "error.album_access_denied")));
+            }
             let Some(album_name) = sanitize_album_name(album_name) else {
                 return Err(AppError::BadRequest(tr(locale, "error.invalid_album_name")));
             };
-            let owner_root = cfg.user_root_path(owner);
+            let owner_root = cfg.user_root_path(owner.as_str());
             let album_dir = albums_root(&owner_root).join(&album_name);
             if !album_dir.exists() {
                 return Err(AppError::NotFound(trf(
@@ -2487,6 +2507,7 @@ pub async fn api_albums_share(
     let Some((username, root_path)) = cfg.get_session_and_root(&token).await else {
         return Err(AppError::unauthorized(locale.as_str()));
     };
+    let _meta_guard = super::helpers::ALBUM_META_LOCK.lock().await;
     let Some(dir_name) = sanitize_album_name(&payload.dir_name) else {
         return Err(AppError::BadRequest(tr(
             locale.as_str(),
@@ -2549,6 +2570,7 @@ pub async fn api_albums_unshare(
     let Some(root_path) = cfg.get_root_path(&token).await else {
         return Err(AppError::unauthorized(locale.as_str()));
     };
+    let _meta_guard = super::helpers::ALBUM_META_LOCK.lock().await;
     let Some(dir_name) = sanitize_album_name(&payload.dir_name) else {
         return Err(AppError::BadRequest(tr(
             locale.as_str(),

@@ -13,7 +13,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use tokio::sync::Mutex;
 
 use super::accent::{default_accent, normalize_accent};
@@ -25,6 +25,25 @@ use super::wallpaper::WallpaperPrefs;
 
 const SESSION_TTL_LONG_DAYS: i64 = 7;
 const SESSION_TTL_SHORT_HOURS: i64 = 24;
+
+/// Top-level entries under `dist/data` that are not user homes.
+const RESERVED_USERNAMES: &[&str] = &["cache", "config", "temp", "models"];
+
+pub(crate) fn password_is_acceptable(password: &str) -> bool {
+    let length = password.chars().count();
+    (8..=256).contains(&length)
+}
+
+pub(crate) fn valid_username(username: &str) -> bool {
+    !username.is_empty()
+        && username.len() <= 16
+        && username
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && !RESERVED_USERNAMES
+            .iter()
+            .any(|reserved| username.eq_ignore_ascii_case(reserved))
+}
 
 // ── Role enum ────────────────────────────────────────────────────────────────
 
@@ -125,24 +144,25 @@ impl UserManager {
         preferred_locale: &str,
         request_locale: &str,
     ) -> Result<(), AppError> {
-        if self.users.lock().await.contains_key(username) {
-            return Err(AppError::UserAlreadyExists(trf(
-                request_locale,
-                "error.user_exists",
-                &[("username", username.to_owned())],
-            )));
-        }
-        if username.is_empty()
-            || !username
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_')
-            || username.len() > 16
-        {
+        if !valid_username(username) {
             return Err(AppError::UserNameInvalid(trf(
                 request_locale,
                 "error.invalid_username",
                 &[("username", username.to_owned())],
             )));
+        }
+        {
+            let users = self.users.lock().await;
+            if users
+                .keys()
+                .any(|existing| existing.eq_ignore_ascii_case(username))
+            {
+                return Err(AppError::UserAlreadyExists(trf(
+                    request_locale,
+                    "error.user_exists",
+                    &[("username", username.to_owned())],
+                )));
+            }
         }
         let passphrase = passphrase.to_owned();
         let passphrase_hash = tokio::task::spawn_blocking(move || {
@@ -162,7 +182,10 @@ impl UserManager {
         };
 
         let mut users_locked = self.users.lock().await;
-        if users_locked.contains_key(username) {
+        if users_locked
+            .keys()
+            .any(|existing| existing.eq_ignore_ascii_case(username))
+        {
             return Err(AppError::UserAlreadyExists(trf(
                 request_locale,
                 "error.user_exists",
@@ -186,23 +209,23 @@ impl UserManager {
     }
 
     pub async fn login(&self, username: &str, passphrase: &str) -> bool {
-        let Some(passphrase_hash) = self
+        let known = self
             .users
             .lock()
             .await
             .get(username)
-            .map(|info| info.passphrase_hash.clone())
-        else {
-            return false;
-        };
+            .map(|info| (info.passphrase_hash.clone(), true));
+        let (passphrase_hash, known) =
+            known.unwrap_or_else(|| (dummy_password_hash().to_owned(), false));
         let passphrase = passphrase.to_owned();
         tokio::task::spawn_blocking(move || {
             let Ok(parsed) = argon2::PasswordHash::new(&passphrase_hash) else {
                 return false;
             };
-            Argon2::default()
-                .verify_password(passphrase.as_bytes(), &parsed)
-                .is_ok()
+            known
+                && Argon2::default()
+                    .verify_password(passphrase.as_bytes(), &parsed)
+                    .is_ok()
         })
         .await
         .unwrap_or(false)
@@ -625,6 +648,14 @@ impl SessionManager {
         self.save_to_disk(&locked);
     }
 
+    /// Revoke every other session after a password change while keeping the
+    /// caller signed in.
+    pub async fn remove_other_sessions_for_user(&self, username: &str, keep: &str) {
+        let mut locked = self.sessions.lock().await;
+        locked.retain(|token, info| token == keep || info.username != username);
+        self.save_to_disk(&locked);
+    }
+
     /// Caller holds the sessions lock; same atomic, ordered write as `users.json`.
     fn save_to_disk(&self, sessions: &HashMap<String, SessionInfo>) {
         let Some(ref path) = self.persist_path else {
@@ -667,6 +698,19 @@ pub fn extract_token_from_cookie(headers: &axum::http::HeaderMap) -> Option<Stri
         })
 }
 
+/// A valid Argon2 hash used only to keep an unknown username's login cost
+/// close to a known one. The password is not a credential.
+fn dummy_password_hash() -> &'static str {
+    static HASH: OnceLock<String> = OnceLock::new();
+    HASH.get_or_init(|| {
+        let salt = SaltString::generate(&mut OsRng);
+        Argon2::default()
+            .hash_password(b"lumeno-invalid-login", &salt)
+            .map(|hash| hash.serialize().to_string())
+            .unwrap_or_default()
+    })
+}
+
 fn generate_secure_token() -> String {
     let mut rng = rand::rng();
     let mut random_bytes = [0u8; 32];
@@ -693,18 +737,22 @@ pub async fn api_login(
 ) -> impl IntoResponse {
     type Result = std::result::Result<Json<serde_json::Value>, AppError>;
 
-    if let Err(error) = rate_limiter.check_for(addr.ip(), locale.as_str()).await {
-        return Result::Err(error).into_response();
-    }
-
+    let client_ip = RateLimiter::client_ip(&headers, addr, cfg.trust_proxy_headers);
     let LoginPayload {
         username,
         passphrase,
         keep_login,
     } = payload.0;
+    if let Err(error) = rate_limiter
+        .check_for_key(client_ip, &username, locale.as_str())
+        .await
+    {
+        return Result::Err(error).into_response();
+    }
     let passphrase = cfg.prehash_passphrase(&passphrase);
     let response_locale = cfg.user_manager.get_locale(&username).await;
     if !cfg.user_manager.login(&username, &passphrase).await {
+        rate_limiter.record_failure_for(client_ip, &username).await;
         return Result::Err(AppError::ErrorUserNameOrPassword(tr(
             &response_locale,
             "error.invalid_credentials",
@@ -756,16 +804,29 @@ pub struct RegisterPayload {
 
 pub async fn api_register(
     locale: RequestLocale,
+    headers: HeaderMap,
     ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Extension(rate_limiter): Extension<RateLimiter>,
     Extension(cfg): Extension<Arc<AppState>>,
     payload: Json<RegisterPayload>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    rate_limiter.check_for(addr.ip(), locale.as_str()).await?;
     let RegisterPayload {
         username,
         passphrase,
     } = payload.0;
+    let client_ip = RateLimiter::client_ip(&headers, addr, cfg.trust_proxy_headers);
+    rate_limiter
+        .check_for_key(client_ip, &format!("register:{username}"), locale.as_str())
+        .await?;
+    rate_limiter
+        .record_failure_for(client_ip, &format!("register:{username}"))
+        .await;
+    if !super::auth::password_is_acceptable(&passphrase) {
+        return Err(AppError::BadRequest(tr(
+            locale.as_str(),
+            "error.password_too_short",
+        )));
+    }
 
     // Check if registration is allowed
     if !cfg.settings_manager.allow_registration().await {
@@ -775,6 +836,20 @@ pub async fn api_register(
         )));
     }
 
+    if !super::auth::valid_username(&username) {
+        return Err(AppError::UserNameInvalid(tr(
+            locale.as_str(),
+            "error.invalid_username",
+        )));
+    }
+    let user_dir = cfg.data_path.join(&username);
+    if tokio::fs::try_exists(&user_dir).await.unwrap_or(true) {
+        return Err(AppError::UserAlreadyExists(trf(
+            locale.as_str(),
+            "error.user_exists",
+            &[("username", username.clone())],
+        )));
+    }
     let passphrase = cfg.prehash_passphrase(&passphrase);
     cfg.user_manager
         .new_user(
@@ -829,11 +904,17 @@ pub async fn api_whoami(
 
 pub async fn api_logout(
     locale: RequestLocale,
+    headers: HeaderMap,
     token: Token,
     Extension(cfg): Extension<Arc<AppState>>,
 ) -> impl IntoResponse {
     cfg.session_manager.remove_session(token.0.as_str()).await;
-    let cookie_value = "auth_token=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0";
+    let secure = should_use_secure_cookie(&headers, cfg.trust_proxy_headers);
+    let cookie_value = if secure {
+        "auth_token=; HttpOnly; Secure; SameSite=Strict; Path=/; Max-Age=0"
+    } else {
+        "auth_token=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0"
+    };
     let message = tr(locale.as_str(), "response.logged_out");
     Response::builder()
         .status(StatusCode::OK)
@@ -848,7 +929,7 @@ pub async fn api_logout(
 
 #[cfg(test)]
 mod admin_guard_tests {
-    use super::{Role, SessionInfo};
+    use super::{Role, SessionInfo, password_is_acceptable, valid_username};
 
     #[test]
     fn require_admin_allows_admins_and_refuses_users() {
@@ -870,5 +951,21 @@ mod admin_guard_tests {
             crate::backend::common::AppError::Forbidden(_)
         ));
         assert!(!error.to_string().is_empty());
+    }
+
+    #[test]
+    fn reserved_and_case_colliding_usernames_are_rejected() {
+        assert!(!valid_username("cache"));
+        assert!(!valid_username("config"));
+        assert!(!valid_username("Cache"));
+        assert!(!valid_username(""));
+        assert!(valid_username("alice_1"));
+    }
+
+    #[test]
+    fn passwords_have_a_minimum_and_maximum_length() {
+        assert!(!password_is_acceptable("1234567"));
+        assert!(password_is_acceptable("12345678"));
+        assert!(!password_is_acceptable(&"x".repeat(257)));
     }
 }

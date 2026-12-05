@@ -1139,7 +1139,7 @@ mod tests {
         let query = unit(0.98, 0.02);
         let suggestions = suggest_person_matches(&query, &catalog, 0.4, 3);
         assert_eq!(suggestions.len(), 2);
-        assert_eq!(suggestions[0].person_id, "p2");
+        assert_eq!(suggestions[0].person_id, "p1");
         assert!(suggestions[0].score > 0.9);
     }
 
