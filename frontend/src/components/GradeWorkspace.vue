@@ -382,6 +382,8 @@ async function flushPatches() {
   if (pendingPatches.size === 0) return;
   const seq = patchSeq;
   const batch = [...pendingPatches.values()];
+  const geometryOnly = batch.length > 0
+    && batch.every((node) => node.id === "crop" || node.id === "rotate");
   pendingPatches.clear();
   const ctrl = new AbortController();
   patchAbort = ctrl;
@@ -428,7 +430,7 @@ async function flushPatches() {
     void flushPatches();
     return;
   }
-  if (finished && patchAbort === ctrl && seq === patchSeq && pendingPatches.size === 0) {
+  if (finished && patchAbort === ctrl && seq === patchSeq && pendingPatches.size === 0 && !geometryOnly) {
     armFull(0);
   }
 }

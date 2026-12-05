@@ -74,6 +74,9 @@ struct GradeSession {
     hdr_preview: bool,
     /// Encoded previews kept until the browser fetches them by URL.
     preview_images: HashMap<String, PreviewImage>,
+    /// Last encoded preview reused for geometry-only edits.
+    last_preview: Option<PreviewImage>,
+    last_preview_kind: Option<&'static str>,
     small: Frame,
     small_cache: HashMap<String, std::sync::Arc<Frame>>,
     /// Original working pixels. Filled by the full-size pass, not by the fast open.
@@ -390,6 +393,8 @@ fn open_session(
         preview_profile,
         hdr_preview,
         preview_images: HashMap::new(),
+        last_preview: None,
+        last_preview_kind: None,
         small: source.duplicate(),
         small_cache: HashMap::new(),
         full: Arc::new(Mutex::new(None)),
@@ -488,6 +493,7 @@ struct Prepared {
     full_path: Option<std::path::PathBuf>,
     full_raw: bool,
     full_slot: Option<Arc<Mutex<Option<Frame>>>>,
+    geometry_only: bool,
 }
 
 impl Drop for Prepared {
@@ -514,6 +520,7 @@ fn prepare_preview(token: String, rev: u64) -> Result<Prepared, String> {
         full_path: None,
         full_raw: false,
         full_slot: None,
+        geometry_only: false,
         doc,
         arc: Arc::clone(&arc),
         job,
@@ -538,10 +545,15 @@ fn prepare_patch(token: String, locale: String, body: NodeBody) -> Result<Prepar
     for id in &dirty {
         session.full_cache.remove(id);
     }
+    let geometry_only = dirty
+        .iter()
+        .all(|id| id == "export" || id == "rotate" || id == "crop")
+        && dirty.iter().any(|id| id == "rotate" || id == "crop");
     let job = session.claim(RenderKind::Incremental);
     let prepared = Prepared {
         rev: session.rev,
         generation: session.edit_gen,
+        geometry_only,
         doc: session.doc.clone(),
         source: Some(session.small.duplicate()),
         cache: session.small_cache.clone(),
@@ -576,6 +588,7 @@ fn prepare_full(token: String, rev: u64) -> Result<Prepared, String> {
         full_path: Some(session.path.clone()),
         full_raw: session.raw,
         full_slot: Some(Arc::clone(&session.full)),
+        geometry_only: false,
         arc: Arc::clone(&arc),
         job,
     };
@@ -745,6 +758,12 @@ fn execute_prepared(mut prepared: Prepared) -> Result<Value, String> {
         &prepared.job.cancel,
     );
     let kind = prepared.kind;
+    let geometry_only = prepared.geometry_only;
+    let preview_kind = if kind == RenderKind::Full {
+        "full"
+    } else {
+        "small"
+    };
     let generation = prepared.generation;
     let rev = prepared.rev;
     let locale = prepared.locale.clone();
@@ -765,15 +784,26 @@ fn execute_prepared(mut prepared: Prepared) -> Result<Value, String> {
     session.preview_profile = preview_profile;
     let histogram_profile = output_profile_for_doc(&session.doc).unwrap_or(preview_profile);
     let histogram = histogram_json(&rendered.frame, histogram_profile);
-    let Some((bytes, content_type)) =
-        preview_image(&rendered.preview, &rendered.frame, preview_profile, quality)
-    else {
-        return Err("grade preview encode failed".to_string());
-    };
-    let preview_kind = if kind == RenderKind::Full {
-        "full"
+    let cached_preview = if geometry_only && session.last_preview_kind == Some(preview_kind) {
+        session.last_preview.clone()
     } else {
-        "small"
+        None
+    };
+    let (bytes, content_type) = if let Some(preview) = cached_preview {
+        (preview.bytes, preview.content_type)
+    } else {
+        let Some((bytes, content_type)) =
+            preview_image(&rendered.preview, &rendered.frame, preview_profile, quality)
+        else {
+            return Err("grade preview encode failed".to_string());
+        };
+        let preview = PreviewImage {
+            bytes: Bytes::from(bytes),
+            content_type,
+        };
+        session.last_preview = Some(preview.clone());
+        session.last_preview_kind = Some(preview_kind);
+        (preview.bytes, preview.content_type)
     };
     let generation = session.edit_gen;
     let generation_prefix = format!("{generation}:");
