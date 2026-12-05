@@ -30,8 +30,8 @@ html {
     font-family: var(--font-sans);
     font-size: calc(16px * var(--ui-scale, 1));
     letter-spacing: 0.01em;
-    --accent: #f59e0b;
-    --accent-rgb: 245 158 11;
+    --accent: #3b82f6;
+    --accent-rgb: 59 130 246;
     --safe-top-js: 0px;
     --safe-right-js: 0px;
     --safe-bottom-js: 0px;
@@ -483,27 +483,27 @@ html.dark .app-card {
 }
 
 .app-split-r {
-    border-right: 1px solid rgb(28 25 23 / 0.16);
+    border-right: 1px solid rgb(28 25 23 / 0.10);
 }
 
 html.dark .app-split-r {
-    border-right-color: rgb(255 255 255 / 0.12);
+    border-right-color: rgb(255 255 255 / 0.08);
 }
 
 .app-split-b {
-    border-bottom: 1px solid rgb(28 25 23 / 0.16);
+    border-bottom: 1px solid rgb(28 25 23 / 0.10);
 }
 
 html.dark .app-split-b {
-    border-bottom-color: rgb(255 255 255 / 0.12);
+    border-bottom-color: rgb(255 255 255 / 0.08);
 }
 
 .app-split-t {
-    border-top: 1px solid rgb(28 25 23 / 0.16);
+    border-top: 1px solid rgb(28 25 23 / 0.10);
 }
 
 html.dark .app-split-t {
-    border-top-color: rgb(255 255 255 / 0.12);
+    border-top-color: rgb(255 255 255 / 0.08);
 }
 
 .app-btn {

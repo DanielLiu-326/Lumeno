@@ -3,7 +3,7 @@ pub const ACCENT_PRESET_IDS: &[&str] = &[
 ];
 
 pub fn default_accent() -> String {
-    "amber".to_owned()
+    "blue".to_owned()
 }
 
 pub fn normalize_accent(value: &str) -> String {

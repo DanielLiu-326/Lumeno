@@ -31,9 +31,21 @@ const taskListOpen = ref(false);
 const notificationOpen = ref(false);
 const toastVisible = ref(false);
 const toastMessage = ref("");
+const taskMenuOrigin = ref("sidebar");
+const notificationMenuOrigin = ref("sidebar");
 const theme = ref("light");
 const isMobile = ref(false);
+const sidebarCollapsed = ref(true);
+const topbarCollapsed = ref(true);
+const topbarHidden = computed(() => !isMobile.value && topbarCollapsed.value);
 let toastTimer = null;
+
+function toggleSidebarCollapse() {
+  sidebarCollapsed.value = !sidebarCollapsed.value;
+  topbarCollapsed.value = sidebarCollapsed.value;
+  localStorage.setItem("lumeno.sidebarCollapsed", sidebarCollapsed.value ? "1" : "0");
+  localStorage.setItem("lumeno.topbarCollapsed", topbarCollapsed.value ? "1" : "0");
+}
 
 const notifications = ref([]);
 
@@ -124,9 +136,10 @@ function toggleTheme() {
   applyTheme(isDark.value ? "light" : "dark", true);
 }
 
-function openTaskList() {
+function openTaskList(origin = "sidebar") {
   taskListOpen.value = !taskListOpen.value;
   if (taskListOpen.value) {
+    taskMenuOrigin.value = origin;
     notificationOpen.value = false;
   }
 }
@@ -135,9 +148,10 @@ watch(taskListOpen, (open) => {
   app.setTaskListExpanded(open);
 });
 
-function openNotifications() {
+function openNotifications(origin = "sidebar") {
   notificationOpen.value = !notificationOpen.value;
   if (notificationOpen.value) {
+    notificationMenuOrigin.value = origin;
     taskListOpen.value = false;
   }
   if (notificationOpen.value) {
@@ -166,6 +180,8 @@ function preventBrowserGesture(event) {
 onMounted(() => {
   const saved = localStorage.getItem("album-theme");
   applyTheme(saved === "dark" ? "dark" : "light");
+  sidebarCollapsed.value = localStorage.getItem("lumeno.sidebarCollapsed") !== "0";
+  topbarCollapsed.value = sidebarCollapsed.value;
   updateViewportMode();
   syncAppViewport();
   hideBrowserChrome();
@@ -355,9 +371,16 @@ function openDiscoveryPhoto({ photo, navPhotos, fullscreen = true }) {
       :is-dark="isDark"
       :username="app.currentUser"
       :avatar="app.userAvatar"
+      :collapsed="sidebarCollapsed"
+      :active-task-count="activeTaskCount"
+      :unread-notification-count="unreadNotificationCount"
+      :task-pie-style="taskPieStyle"
       @switch-tab="switchTab"
       @open-account="openAccountSettings"
       @logout="app.logout"
+      @toggle-collapse="toggleSidebarCollapse"
+      @open-tasks="openTaskList('sidebar')"
+      @open-notifications="openNotifications('sidebar')"
     />
 
     <Transition
@@ -385,15 +408,21 @@ function openDiscoveryPhoto({ photo, navPhotos, fullscreen = true }) {
           :is-dark="isDark"
           :username="app.currentUser"
           :avatar="app.userAvatar"
+          :active-task-count="activeTaskCount"
+          :unread-notification-count="unreadNotificationCount"
+          :task-pie-style="taskPieStyle"
           @switch-tab="(tab) => { switchTab(tab); mobileSidebarOpen = false; }"
           @open-account="openAccountSettings"
           @logout="app.logout"
+          @open-tasks="openTaskList('sidebar')"
+          @open-notifications="openNotifications('sidebar')"
         />
       </div>
     </Transition>
 
     <div class="relative z-10 flex flex-1 flex-col overflow-hidden">
       <div
+        v-show="!topbarHidden"
         class="relative z-50 app-split-b px-4 pb-3 app-frost-toolbar"
         :style="{ paddingTop: 'calc(0.75rem + var(--safe-top, 0px))' }"
       >
@@ -423,7 +452,7 @@ function openDiscoveryPhoto({ photo, navPhotos, fullscreen = true }) {
             <button
               class="app-btn app-btn-icon relative h-11 w-11 md:h-10 md:w-10"
               :title="t('topbar.tasks')"
-              @click.stop="openTaskList"
+              @click.stop="openTaskList('topbar')"
             >
               <template v-if="activeTaskCount > 0">
                 <span class="relative flex h-6 w-6 items-center justify-center rounded-full" :style="taskPieStyle">
@@ -438,11 +467,10 @@ function openDiscoveryPhoto({ photo, navPhotos, fullscreen = true }) {
                 {{ activeTaskCount }}
               </span>
             </button>
-
             <button
               class="app-btn app-btn-icon relative h-11 w-11 md:h-10 md:w-10"
               :title="t('topbar.notifications')"
-              @click.stop="openNotifications"
+              @click.stop="openNotifications('topbar')"
             >
               <IconBell class="h-5 w-5" />
               <span
@@ -452,7 +480,6 @@ function openDiscoveryPhoto({ photo, navPhotos, fullscreen = true }) {
                 {{ unreadNotificationCount }}
               </span>
             </button>
-
             <button
               class="app-btn app-btn-icon h-11 w-11 md:h-10 md:w-10"
               :title="isDark ? t('topbar.switchToLight') : t('topbar.switchToDark')"
@@ -461,7 +488,6 @@ function openDiscoveryPhoto({ photo, navPhotos, fullscreen = true }) {
               <IconSun v-if="isDark" class="h-5 w-5 text-yellow-300" />
               <IconMoon v-else class="h-5 w-5 text-yellow-700" />
             </button>
-
             <Teleport to="body">
             <Transition name="app-dropdown" :duration="{ enter: 300, leave: 200 }">
             <div
@@ -470,7 +496,10 @@ function openDiscoveryPhoto({ photo, navPhotos, fullscreen = true }) {
               class="app-dropdown-surface app-frost-popover z-[90]"
               :class="isMobile
                 ? 'app-overlay-screen fixed inset-0 flex flex-col border-none rounded-none'
-                : 'fixed right-4 top-[calc(var(--safe-top,0px)+4.25rem)] w-[22rem] rounded-2xl'"
+                : 'fixed w-[22rem] rounded-2xl'"
+              :style="!isMobile && notificationMenuOrigin === 'sidebar'
+                ? { left: sidebarCollapsed ? '4.75rem' : '14.5rem', right: 'auto', bottom: '0.75rem', top: 'auto' }
+                : (!isMobile ? { right: '1rem', top: 'calc(var(--safe-top, 0px) + 4.25rem)' } : null)"
               @click.stop
             >
               <div class="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[inherit]">
@@ -515,7 +544,10 @@ function openDiscoveryPhoto({ photo, navPhotos, fullscreen = true }) {
               class="app-dropdown-surface app-frost-popover z-[90]"
               :class="isMobile
                 ? 'app-overlay-screen fixed inset-0 flex flex-col border-none rounded-none'
-                : 'fixed right-16 top-[calc(var(--safe-top,0px)+4.25rem)] w-[26rem] rounded-2xl'"
+                : 'fixed w-[26rem] rounded-2xl'"
+              :style="!isMobile && taskMenuOrigin === 'sidebar'
+                ? { left: sidebarCollapsed ? '4.75rem' : '14.5rem', right: 'auto', bottom: '0.75rem', top: 'auto' }
+                : (!isMobile ? { right: '4rem', top: 'calc(var(--safe-top, 0px) + 4.25rem)' } : null)"
               @click.stop
             >
               <div class="flex min-h-0 flex-1 flex-col overflow-hidden rounded-[inherit]">
@@ -593,7 +625,10 @@ function openDiscoveryPhoto({ photo, navPhotos, fullscreen = true }) {
 
       <div
         class="relative z-10 flex min-h-0 flex-1 overflow-hidden"
-        :class="isMobile && activeTab === 'albums' ? 'p-0' : 'gap-5 p-3 md:p-6'"
+        :class="[
+          isMobile && activeTab !== 'albums' ? 'p-3' : '',
+          !isMobile && (activeTab === 'dashboard' || activeTab === 'files') ? 'p-2 md:p-4' : '',
+        ]"
       >
         <!-- Keep mounted so photo detail overlay works from other tabs. -->
         <div
@@ -604,6 +639,7 @@ function openDiscoveryPhoto({ photo, navPhotos, fullscreen = true }) {
           <AlbumPanel
             ref="albumPanelRef"
             :is-dark="isDark"
+            :flush="!isMobile"
             :grid-paused="activeTab !== 'albums'"
             :busy-albums="app.busy.albums"
             :albums="app.albums"
@@ -699,6 +735,7 @@ function openDiscoveryPhoto({ photo, navPhotos, fullscreen = true }) {
           <div class="min-h-0 min-w-0 w-full">
             <FileBrowserPanel
               :is-dark="isDark"
+              :flush="!isMobile"
               :all-selected="app.allSelected"
               :breadcrumb-parts="app.breadcrumbParts"
               :busy-list="app.busy.list"
@@ -748,6 +785,7 @@ function openDiscoveryPhoto({ photo, navPhotos, fullscreen = true }) {
           <div class="min-h-0 min-w-0 w-full">
             <SettingsPanel
               :is-dark="isDark"
+              :flush="!isMobile"
               :initial-section="settingsSection"
               :section-focus="settingsFocus"
               :members="app.members"

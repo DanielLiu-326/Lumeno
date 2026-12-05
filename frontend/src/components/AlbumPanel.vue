@@ -93,6 +93,7 @@ const props = defineProps({
   fetchPhotosByPaths: { type: Function, default: null },
   /** Phone shell: hide list + desktop toolbar, keep grid/detail/dialogs. */
   embedded: { type: Boolean, default: false },
+  flush: { type: Boolean, default: false },
   /** Pause virtualized grid work while the album overlay is off-screen. */
   gridPaused: { type: Boolean, default: false },
 });
@@ -2437,8 +2438,8 @@ defineExpose({
     class="flex h-full min-h-0 flex-col overflow-hidden"
     :class="[
       isDark ? 'text-stone-100' : '',
-      embedded ? '' : 'app-frost-glass',
-      embedded || isMobile ? 'rounded-none' : 'app-card rounded-2xl',
+      embedded || props.flush ? '' : 'app-frost-glass',
+      embedded || isMobile || props.flush ? 'rounded-none' : 'app-card rounded-2xl',
     ]"
   >
     <!-- ═══════════════════════════════════════════

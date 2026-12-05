@@ -38,6 +38,7 @@ const props = defineProps({
   initialSection: { type: String, default: "preferences" },
   sectionFocus: { type: Number, default: 0 },
   hideFrame: { type: Boolean, default: false },
+  flush: { type: Boolean, default: false },
 });
 
 const emit = defineEmits(["update-settings", "scan-thumbnails", "update-preferences", "update-member", "update-password", "delete-member", "reset-member-password", "preview-wallpaper", "preview-accent"]);
@@ -392,7 +393,7 @@ function promptResetPassword(member) {
   <section class="flex h-full flex-col overflow-hidden"
     :class="[
       isDark ? 'text-stone-100' : 'text-stone-900',
-      hideFrame ? '' : 'app-frost app-card rounded-2xl',
+      hideFrame || props.flush ? '' : 'app-frost app-card rounded-2xl',
     ]">
 
     <!-- Header with back button on mobile when viewing content -->

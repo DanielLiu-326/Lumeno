@@ -150,7 +150,7 @@ const PRESET_BY_SWATCH = new Map(
 );
 
 export function defaultAccent() {
-  return "amber";
+  return "blue";
 }
 
 function normalizeHex(value) {

@@ -171,6 +171,8 @@ export default {
 
     // Top bar
     "topbar.openSidebar": "Open sidebar",
+    "topbar.collapseSidebar": "Collapse sidebar",
+    "topbar.expandSidebar": "Expand sidebar",
     "topbar.tasks": "Background tasks",
     "topbar.notifications": "Notifications",
     "topbar.switchToLight": "Switch to light mode",

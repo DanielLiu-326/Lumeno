@@ -171,6 +171,8 @@ export default {
 
     // Top bar
     "topbar.openSidebar": "打开侧栏",
+    "topbar.collapseSidebar": "折叠侧栏",
+    "topbar.expandSidebar": "展开侧栏",
     "topbar.tasks": "后台任务",
     "topbar.notifications": "通知",
     "topbar.switchToLight": "切换到明亮模式",

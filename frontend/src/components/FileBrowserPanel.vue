@@ -33,6 +33,7 @@ const props = defineProps({
   formatTime: { type: Function, required: true },
   viewMode: { type: String, required: true },
   embedded: { type: Boolean, default: false },
+  flush: { type: Boolean, default: false },
 });
 
 const emit = defineEmits([
@@ -403,7 +404,7 @@ defineExpose({ openUpload, closeActionMenu });
     class="flex h-full min-h-0 flex-col"
     :class="[
       props.isDark ? 'text-stone-100' : '',
-      embedded ? '' : 'app-frost app-card rounded-2xl p-4 md:p-6',
+      embedded || props.flush ? '' : 'app-frost app-card rounded-2xl p-4 md:p-6',
     ]"
   >
     <!-- Header + toolbar -->
