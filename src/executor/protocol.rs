@@ -93,6 +93,10 @@ pub struct ExecutorView {
     pub online: bool,
     pub code: String,
     pub last_seen: u64,
+    #[serde(default)]
+    pub created_at: u64,
+    #[serde(default)]
+    pub ip: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -105,6 +109,8 @@ pub struct PriorityUpdate {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PriorityEntry {
     pub fingerprint: String,
+    #[serde(default)]
+    pub kind: Option<RunnerKind>,
     pub priority: i32,
 }
 
@@ -116,4 +122,10 @@ pub struct TrustRequest {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct RemoveRequest {
     pub fingerprint: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct RenameRequest {
+    pub fingerprint: String,
+    pub name: String,
 }

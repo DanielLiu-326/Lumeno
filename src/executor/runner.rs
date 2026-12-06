@@ -26,6 +26,9 @@ fn log(message: impl AsRef<str>) {
 pub struct RunnerConfig {
     pub server: String,
     pub state_dir: PathBuf,
+    /// Shared by every capability of one instance: the fingerprint lives here so
+    /// grade and AI register under the same identity.
+    pub identity_dir: PathBuf,
     pub name: String,
     pub kind: RunnerKind,
     pub batch: usize,
@@ -44,15 +47,11 @@ pub struct RunnerOptions {
 
 impl RunnerOptions {
     pub fn config_for(&self, kind: RunnerKind) -> RunnerConfig {
-        let multiple = self.features.len() > 1;
         RunnerConfig {
             server: self.server.clone(),
             state_dir: self.state_dir.join(kind.as_str()),
-            name: if multiple {
-                format!("{}-{}", self.name, kind.as_str())
-            } else {
-                self.name.clone()
-            },
+            identity_dir: self.state_dir.clone(),
+            name: self.name.clone(),
             kind,
             batch: self.batch,
             models_dir: self.models_dir.clone(),
@@ -148,7 +147,7 @@ async fn pair(
     executor: &dyn TaskExecutor,
     state_dir: &Path,
 ) -> Result<Pairing, String> {
-    let fingerprint = load_or_create(&state_dir.join("fingerprint"), "fingerprint", 32)
+    let fingerprint = load_or_create(&config.identity_dir.join("fingerprint"), "fingerprint", 32)
         .map_err(|error| format!("read runner fingerprint: {error}"))?;
     let token_path = state_dir.join("token");
     let saved_token = std::fs::read_to_string(&token_path)
@@ -223,8 +222,11 @@ async fn pair(
     loop {
         let response = http
             .get(format!(
-                "{}/api/executors/pair/{}?code={}",
-                config.server, fingerprint, code
+                "{}/api/executors/pair/{}?code={}&kind={}",
+                config.server,
+                fingerprint,
+                code,
+                config.kind.as_str()
             ))
             .send()
             .await

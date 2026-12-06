@@ -155,7 +155,7 @@ docker run --rm lumeno:local sh -c 'ldconfig -p | grep libheif'
 cargo +nightly build --release --bin lumeno-runner
 ```
 
-默认同时启动调色和 AI，并分别为两个能力打印配对请求、四位配对码和指纹：
+默认同时启动调色和 AI，两种能力共用**同一个指纹和名称**，分别为每种能力打印配对请求和四位配对码：
 
 ```bash
 ./target/release/lumeno-runner \

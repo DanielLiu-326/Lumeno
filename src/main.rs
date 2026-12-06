@@ -46,11 +46,11 @@ use backend::common::{
     AppState, ConcurrencyLimiter, RateLimiter, security_headers, spawn_cache_gc,
 };
 use backend::executor_api::{
-    api_admin_executor_priorities, api_admin_executor_remove, api_admin_executor_trust,
-    api_admin_executors, api_executor_cancel, api_executor_fail, api_executor_heartbeat,
-    api_executor_hello, api_executor_model_file, api_executor_model_manifest, api_executor_pair,
-    api_executor_pair_status, api_executor_poll, api_executor_progress, api_executor_result,
-    api_executor_task_input, api_executor_task_lut,
+    api_admin_executor_priorities, api_admin_executor_remove, api_admin_executor_rename,
+    api_admin_executor_trust, api_admin_executors, api_executor_cancel, api_executor_fail,
+    api_executor_heartbeat, api_executor_hello, api_executor_model_file,
+    api_executor_model_manifest, api_executor_pair, api_executor_pair_status, api_executor_poll,
+    api_executor_progress, api_executor_result, api_executor_task_input, api_executor_task_lut,
 };
 use backend::files::{
     api_copy_files, api_delete_files, api_download_file, api_get_file_list, api_move_files,
@@ -418,6 +418,10 @@ async fn main() {
         .route("/api/executors/tasks/{id}/fail", post(api_executor_fail))
         .route("/api/admin/executors", get(api_admin_executors))
         .route("/api/admin/executors/trust", post(api_admin_executor_trust))
+        .route(
+            "/api/admin/executors/rename",
+            post(api_admin_executor_rename),
+        )
         .route(
             "/api/admin/executors/remove",
             post(api_admin_executor_remove),

@@ -154,7 +154,7 @@ The repository builds one optional runner binary with both grade and AI capabili
 cargo +nightly build --release --bin lumeno-runner
 ```
 
-By default it starts both capabilities and prints one pairing request per capability, each with its own four-digit code and fingerprint:
+By default it starts both capabilities under **one fingerprint and one name**, printing one pairing request per capability with its own four-digit code:
 
 ```bash
 ./target/release/lumeno-runner \

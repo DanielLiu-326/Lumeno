@@ -10,12 +10,24 @@ use std::sync::Arc;
 use crate::executor::hub::ExecutorHub;
 use crate::executor::protocol::{
     ExecutorView, PairRequest, PairStatus, PollRequest, PriorityUpdate, ProgressRequest,
-    RemoveRequest, TrustRequest,
+    RemoveRequest, RenameRequest, RunnerKind, TrustRequest,
 };
 
 use super::common::{AppError, AppState, Ctx, create_response};
 
 const RESULT_LIMIT: usize = 1024 * 1024 * 1024;
+
+fn peer_ip(headers: &HeaderMap) -> String {
+    for name in ["x-forwarded-for", "x-real-ip"] {
+        if let Some(value) = headers.get(name).and_then(|value| value.to_str().ok()) {
+            let first = value.split(',').next().unwrap_or("").trim();
+            if !first.is_empty() {
+                return first.to_string();
+            }
+        }
+    }
+    String::new()
+}
 
 fn bearer(headers: &HeaderMap) -> Option<&str> {
     headers
@@ -33,6 +45,7 @@ fn hub(cfg: &AppState) -> &Arc<ExecutorHub> {
 #[derive(Deserialize)]
 pub struct PairStatusQuery {
     code: String,
+    kind: RunnerKind,
 }
 
 #[derive(Deserialize)]
@@ -42,10 +55,11 @@ pub struct RunnerQuery {
 
 pub async fn api_executor_pair(
     Extension(cfg): Extension<Arc<AppState>>,
+    headers: HeaderMap,
     Json(request): Json<PairRequest>,
 ) -> Result<Json<PairStatus>, AppError> {
     hub(&cfg)
-        .pair(request)
+        .pair(request, &peer_ip(&headers))
         .await
         .map(Json)
         .map_err(AppError::BadRequest)
@@ -57,7 +71,7 @@ pub async fn api_executor_pair_status(
     Query(query): Query<PairStatusQuery>,
 ) -> Result<Json<PairStatus>, AppError> {
     hub(&cfg)
-        .pair_status(&fingerprint, &query.code)
+        .pair_status(&fingerprint, query.kind, &query.code)
         .await
         .map(Json)
         .map_err(AppError::BadRequest)
@@ -360,6 +374,20 @@ pub async fn api_admin_executor_trust(
         .require_admin(&ctx.locale, "error.admin_only_settings")?;
     hub(&cfg)
         .trust(&request.fingerprint)
+        .await
+        .map_err(AppError::BadRequest)?;
+    Ok(create_response(true, "", 0, None))
+}
+
+pub async fn api_admin_executor_rename(
+    ctx: Ctx,
+    Extension(cfg): Extension<Arc<AppState>>,
+    Json(request): Json<RenameRequest>,
+) -> Result<Json<serde_json::Value>, AppError> {
+    ctx.session
+        .require_admin(&ctx.locale, "error.admin_only_settings")?;
+    hub(&cfg)
+        .rename(&request.fingerprint, &request.name)
         .await
         .map_err(AppError::BadRequest)?;
     Ok(create_response(true, "", 0, None))

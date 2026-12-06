@@ -37,6 +37,8 @@ struct ExecutorRecord {
     /// runner fetches it or on restart.
     pending_token: Option<String>,
     last_seen: u64,
+    #[serde(default)]
+    ip: String,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -108,10 +110,19 @@ pub struct ExecutorHub {
 impl ExecutorHub {
     pub fn new(data_path: impl Into<PathBuf>) -> Arc<Self> {
         let data_path = data_path.into();
-        let persisted = std::fs::read_to_string(data_path.join(CONFIG_FILE))
+        let mut persisted = std::fs::read_to_string(data_path.join(CONFIG_FILE))
             .ok()
             .and_then(|raw| serde_json::from_str::<Persisted>(&raw).ok())
             .unwrap_or_default();
+        // Records used to be keyed by fingerprint alone. Key them by
+        // fingerprint + capability so one instance can register grade and AI
+        // under the same fingerprint.
+        let migrated: HashMap<String, ExecutorRecord> = persisted
+            .executors
+            .drain()
+            .map(|(key, record)| (Self::exec_key(&record.fingerprint, record.kind), record))
+            .collect();
+        persisted.executors = migrated;
         Arc::new(Self {
             data_path,
             state: Mutex::new(State {
@@ -131,6 +142,10 @@ impl ExecutorHub {
             return;
         };
         let _ = crate::backend::common::write_file_atomic(&self.path(), &bytes);
+    }
+
+    fn exec_key(fingerprint: &str, kind: RunnerKind) -> String {
+        format!("{fingerprint}:{}", kind.as_str())
     }
 
     fn now_unix() -> u64 {
@@ -167,7 +182,7 @@ impl ExecutorHub {
         format!("{:04}", rand::rng().random_range(0..10_000))
     }
 
-    pub async fn pair(&self, request: PairRequest) -> Result<PairStatus, String> {
+    pub async fn pair(&self, request: PairRequest, ip: &str) -> Result<PairStatus, String> {
         if request.protocol != super::protocol::PROTOCOL_VERSION {
             return Err("unsupported executor protocol".to_string());
         }
@@ -188,7 +203,8 @@ impl ExecutorHub {
             .persisted
             .executors
             .retain(|_, runner| runner.trusted || now.saturating_sub(runner.created_at) < 3600);
-        if !state.persisted.executors.contains_key(&request.fingerprint)
+        let key = Self::exec_key(&request.fingerprint, request.kind);
+        if !state.persisted.executors.contains_key(&key)
             && state
                 .persisted
                 .executors
@@ -202,7 +218,7 @@ impl ExecutorHub {
         let record = state
             .persisted
             .executors
-            .entry(request.fingerprint.clone())
+            .entry(key)
             .or_insert_with(|| ExecutorRecord {
                 fingerprint: request.fingerprint.clone(),
                 name: request.name.clone(),
@@ -216,7 +232,11 @@ impl ExecutorHub {
                 token_hash: None,
                 pending_token: None,
                 last_seen: 0,
+                ip: String::new(),
             });
+        if !ip.is_empty() {
+            record.ip = ip.to_string();
+        }
         if !record.trusted {
             record.name = request.name;
             record.kind = request.kind;
@@ -235,9 +255,15 @@ impl ExecutorHub {
         Ok(status)
     }
 
-    pub async fn pair_status(&self, fingerprint: &str, code: &str) -> Result<PairStatus, String> {
+    pub async fn pair_status(
+        &self,
+        fingerprint: &str,
+        kind: RunnerKind,
+        code: &str,
+    ) -> Result<PairStatus, String> {
         let mut state = self.state.lock().await;
-        let Some(record) = state.persisted.executors.get_mut(fingerprint) else {
+        let key = Self::exec_key(fingerprint, kind);
+        let Some(record) = state.persisted.executors.get_mut(&key) else {
             return Err("runner not found".to_string());
         };
         if record.code != code {
@@ -259,31 +285,51 @@ impl ExecutorHub {
         Ok(status)
     }
 
+    fn authorized_key(state: &Persisted, fingerprint: &str, token: &str) -> Result<String, String> {
+        let hash = Self::token_hash(token);
+        let record = state
+            .executors
+            .iter()
+            .find(|(_, runner)| {
+                runner.fingerprint == fingerprint
+                    && runner.trusted
+                    && runner.token_hash.as_deref() == Some(hash.as_str())
+            })
+            .map(|(key, _)| key.clone());
+        record.ok_or_else(|| "runner token rejected".to_string())
+    }
+
     async fn authenticate(&self, fingerprint: &str, token: &str) -> Result<RunnerKind, String> {
         let state = self.state.lock().await;
-        let Some(record) = state.persisted.executors.get(fingerprint) else {
-            return Err("runner not found".to_string());
-        };
-        if !record.trusted || record.token_hash.as_deref() != Some(Self::token_hash(token).as_str())
-        {
-            return Err("runner token rejected".to_string());
-        }
+        let key = Self::authorized_key(&state.persisted, fingerprint, token)?;
+        let record = state
+            .persisted
+            .executors
+            .get(&key)
+            .ok_or_else(|| "runner not found".to_string())?;
         Ok(record.kind)
     }
 
     pub async fn authorize(&self, fingerprint: &str, token: &str) -> Result<RunnerKind, String> {
+        Ok(self.authorize_key(fingerprint, token).await?.1)
+    }
+
+    async fn authorize_key(
+        &self,
+        fingerprint: &str,
+        token: &str,
+    ) -> Result<(String, RunnerKind), String> {
         let mut state = self.state.lock().await;
-        let Some(record) = state.persisted.executors.get_mut(fingerprint) else {
-            return Err("runner not found".to_string());
-        };
-        if !record.trusted || record.token_hash.as_deref() != Some(Self::token_hash(token).as_str())
-        {
-            return Err("runner token rejected".to_string());
-        }
+        let key = Self::authorized_key(&state.persisted, fingerprint, token)?;
+        let record = state
+            .persisted
+            .executors
+            .get_mut(&key)
+            .ok_or_else(|| "runner not found".to_string())?;
         record.last_seen = Self::now_unix();
         let kind = record.kind;
         self.save(&state);
-        Ok(kind)
+        Ok((key, kind))
     }
 
     pub async fn poll(
@@ -294,12 +340,13 @@ impl ExecutorHub {
         timeout: Duration,
     ) -> Result<Option<TaskAssignment>, String> {
         self.authorize(fingerprint, token).await?;
+        let key = Self::exec_key(fingerprint, request.kind);
         let deadline = Instant::now() + timeout;
         loop {
             {
                 let mut state = self.state.lock().await;
                 let (kind, priority) = {
-                    let Some(record) = state.persisted.executors.get_mut(fingerprint) else {
+                    let Some(record) = state.persisted.executors.get_mut(&key) else {
                         return Err("runner not found".to_string());
                     };
                     if !record.trusted {
@@ -321,15 +368,15 @@ impl ExecutorHub {
                 let online: HashSet<String> = state
                     .persisted
                     .executors
-                    .values()
-                    .filter(|runner| Self::online(runner))
-                    .map(|runner| runner.fingerprint.clone())
+                    .iter()
+                    .filter(|(_, runner)| Self::online(runner))
+                    .map(|(key, _)| key.clone())
                     .collect();
                 for task in state.tasks.values_mut() {
                     let assigned_offline = task
                         .assigned
                         .as_deref()
-                        .is_some_and(|fingerprint| !online.contains(fingerprint));
+                        .is_some_and(|key| !online.contains(key));
                     if assigned_offline || task.lease_until.is_some_and(|lease| lease <= now) {
                         task.assigned = None;
                         task.lease_until = None;
@@ -350,7 +397,7 @@ impl ExecutorHub {
                     if let Some(task) = state.tasks.values_mut().find(|task| {
                         task.runner_kind == kind && task.assigned.is_none() && !task.cancelled
                     }) {
-                        task.assigned = Some(fingerprint.to_string());
+                        task.assigned = Some(key.clone());
                         task.lease_until = Some(now + TASK_LEASE);
                         let assignment = TaskAssignment {
                             id: task.id.to_string(),
@@ -385,12 +432,12 @@ impl ExecutorHub {
         token: &str,
         id: Uuid,
     ) -> Result<PathBuf, String> {
-        self.authorize(fingerprint, token).await?;
+        let (key, _) = self.authorize_key(fingerprint, token).await?;
         let state = self.state.lock().await;
         let Some(task) = state.tasks.get(&id) else {
             return Err("task not found".to_string());
         };
-        if task.assigned.as_deref() != Some(fingerprint) {
+        if task.assigned.as_deref() != Some(key.as_str()) {
             return Err("task is not assigned to this runner".to_string());
         }
         task.input_path
@@ -399,12 +446,12 @@ impl ExecutorHub {
     }
 
     pub async fn heartbeat(&self, fingerprint: &str, token: &str, id: Uuid) -> Result<(), String> {
-        self.authorize(fingerprint, token).await?;
+        let (key, _) = self.authorize_key(fingerprint, token).await?;
         let mut state = self.state.lock().await;
         let Some(task) = state.tasks.get_mut(&id) else {
             return Err("task not found".to_string());
         };
-        if task.assigned.as_deref() != Some(fingerprint) {
+        if task.assigned.as_deref() != Some(key.as_str()) {
             return Err("task is not assigned to this runner".to_string());
         }
         task.lease_until = Some(Instant::now() + TASK_LEASE);
@@ -418,12 +465,12 @@ impl ExecutorHub {
         id: Uuid,
         result: Vec<u8>,
     ) -> Result<(), String> {
-        self.authorize(fingerprint, token).await?;
+        let (key, _) = self.authorize_key(fingerprint, token).await?;
         let mut state = self.state.lock().await;
         let Some(mut task) = state.tasks.remove(&id) else {
             return Err("task not found".to_string());
         };
-        if task.assigned.as_deref() != Some(fingerprint) {
+        if task.assigned.as_deref() != Some(key.as_str()) {
             state.tasks.insert(id, task);
             return Err("task is not assigned to this runner".to_string());
         }
@@ -442,12 +489,12 @@ impl ExecutorHub {
         id: Uuid,
         message: String,
     ) -> Result<(), String> {
-        self.authorize(fingerprint, token).await?;
+        let (key, _) = self.authorize_key(fingerprint, token).await?;
         let mut state = self.state.lock().await;
         let Some(mut task) = state.tasks.remove(&id) else {
             return Err("task not found".to_string());
         };
-        if task.assigned.as_deref() != Some(fingerprint) {
+        if task.assigned.as_deref() != Some(key.as_str()) {
             state.tasks.insert(id, task);
             return Err("task is not assigned to this runner".to_string());
         }
@@ -569,12 +616,12 @@ impl ExecutorHub {
         token: &str,
         id: Uuid,
     ) -> Result<bool, String> {
-        self.authenticate(fingerprint, token).await?;
+        let or_key = Self::exec_key(fingerprint, self.authenticate(fingerprint, token).await?);
         let state = self.state.lock().await;
         let Some(task) = state.tasks.get(&id) else {
             return Ok(true);
         };
-        if task.assigned.as_deref() != Some(fingerprint) {
+        if task.assigned.as_deref() != Some(or_key.as_str()) {
             return Ok(true);
         }
         Ok(task.cancelled)
@@ -601,12 +648,12 @@ impl ExecutorHub {
         id: Uuid,
         lut: &str,
     ) -> Result<PathBuf, String> {
-        self.authenticate(fingerprint, token).await?;
+        let or_key = Self::exec_key(fingerprint, self.authenticate(fingerprint, token).await?);
         let state = self.state.lock().await;
         let Some(task) = state.tasks.get(&id) else {
             return Err("task not found".to_string());
         };
-        if task.assigned.as_deref() != Some(fingerprint) {
+        if task.assigned.as_deref() != Some(or_key.as_str()) {
             return Err("task is not assigned to this runner".to_string());
         }
         let Some(resources) = task.resources.as_ref() else {
@@ -681,6 +728,8 @@ impl ExecutorHub {
                 online: Self::online(runner),
                 code: runner.code.clone(),
                 last_seen: runner.last_seen,
+                created_at: runner.created_at,
+                ip: runner.ip.clone(),
             })
             .collect();
         rows.sort_by(|left, right| {
@@ -692,29 +741,73 @@ impl ExecutorHub {
         rows
     }
 
+    /// Trust every capability registered under one instance fingerprint.
     pub async fn trust(&self, fingerprint: &str) -> Result<(), String> {
         let mut state = self.state.lock().await;
-        let record = state
+        let mut found = false;
+        for record in state
             .persisted
             .executors
-            .get_mut(fingerprint)
-            .ok_or_else(|| "runner not found".to_string())?;
-        if !record.trusted {
-            let token = Self::new_token();
-            record.trusted = true;
-            record.token_hash = Some(Self::token_hash(&token));
-            record.pending_token = Some(token);
+            .values_mut()
+            .filter(|record| record.fingerprint == fingerprint)
+        {
+            found = true;
+            if !record.trusted {
+                let token = Self::new_token();
+                record.trusted = true;
+                record.token_hash = Some(Self::token_hash(&token));
+                record.pending_token = Some(token);
+            }
+        }
+        if !found {
+            return Err("runner not found".to_string());
         }
         self.save(&state);
         self.notify.notify_waiters();
         Ok(())
     }
 
+    pub async fn rename(&self, fingerprint: &str, name: &str) -> Result<(), String> {
+        let name = name.trim();
+        if name.is_empty() || name.len() > 80 {
+            return Err("invalid runner name".to_string());
+        }
+        let mut state = self.state.lock().await;
+        let mut found = false;
+        for record in state
+            .persisted
+            .executors
+            .values_mut()
+            .filter(|record| record.fingerprint == fingerprint)
+        {
+            found = true;
+            record.name = name.to_string();
+        }
+        if !found {
+            return Err("runner not found".to_string());
+        }
+        self.save(&state);
+        Ok(())
+    }
+
     pub async fn remove(&self, fingerprint: &str) -> Result<(), String> {
         let mut state = self.state.lock().await;
-        state.persisted.executors.remove(fingerprint);
+        let keys: Vec<String> = state
+            .persisted
+            .executors
+            .iter()
+            .filter(|(_, record)| record.fingerprint == fingerprint)
+            .map(|(key, _)| key.clone())
+            .collect();
+        for key in &keys {
+            state.persisted.executors.remove(key);
+        }
         for task in state.tasks.values_mut() {
-            if task.assigned.as_deref() == Some(fingerprint) {
+            if task
+                .assigned
+                .as_deref()
+                .is_some_and(|assigned| keys.iter().any(|key| key == assigned))
+            {
                 task.assigned = None;
                 task.lease_until = None;
             }
@@ -729,8 +822,20 @@ impl ExecutorHub {
         state.persisted.local_grade_priority = update.local_grade.clamp(-1000, 1000);
         state.persisted.local_ai_priority = update.local_ai.clamp(-1000, 1000);
         for entry in update.runners {
-            if let Some(record) = state.persisted.executors.get_mut(&entry.fingerprint) {
-                record.priority = entry.priority.clamp(-1000, 1000);
+            let keys: Vec<String> = match entry.kind {
+                Some(kind) => vec![Self::exec_key(&entry.fingerprint, kind)],
+                None => state
+                    .persisted
+                    .executors
+                    .iter()
+                    .filter(|(_, record)| record.fingerprint == entry.fingerprint)
+                    .map(|(key, _)| key.clone())
+                    .collect(),
+            };
+            for key in keys {
+                if let Some(record) = state.persisted.executors.get_mut(&key) {
+                    record.priority = entry.priority.clamp(-1000, 1000);
+                }
             }
         }
         self.save(&state);
@@ -771,11 +876,14 @@ mod tests {
             capabilities: vec!["grade.render".to_string()],
             model_revision: None,
         };
-        let pending = hub.pair(pair).await.unwrap();
+        let pending = hub.pair(pair, "").await.unwrap();
         assert_eq!(pending.status, "pending");
         assert!(hub.authorize(&fingerprint, "bad").await.is_err());
         hub.trust(&fingerprint).await.unwrap();
-        let trusted = hub.pair_status(&fingerprint, "1234").await.unwrap();
+        let trusted = hub
+            .pair_status(&fingerprint, RunnerKind::Grade, "1234")
+            .await
+            .unwrap();
         let token = trusted.token.expect("trusted runner receives one token");
         assert_eq!(
             hub.authorize(&fingerprint, &token).await.unwrap(),
@@ -784,6 +892,7 @@ mod tests {
         hub.update_priorities(PriorityUpdate {
             runners: vec![PriorityEntry {
                 fingerprint: fingerprint.clone(),
+                kind: None,
                 priority: 200,
             }],
             local_grade: 100,
@@ -798,25 +907,85 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
     #[tokio::test]
+    async fn one_instance_pairs_both_capabilities_under_one_fingerprint() {
+        let dir = temp_dir();
+        std::fs::create_dir_all(&dir).unwrap();
+        let hub = ExecutorHub::new(&dir);
+        let fingerprint = "d".repeat(64);
+        for (kind, code) in [(RunnerKind::Grade, "1111"), (RunnerKind::Ai, "2222")] {
+            hub.pair(
+                PairRequest {
+                    protocol: super::super::protocol::PROTOCOL_VERSION,
+                    fingerprint: fingerprint.clone(),
+                    code: code.to_string(),
+                    name: "shared".to_string(),
+                    kind,
+                    capabilities: vec![format!("{}.task", kind.as_str())],
+                    model_revision: None,
+                },
+                "203.0.113.9",
+            )
+            .await
+            .unwrap();
+        }
+        hub.trust(&fingerprint).await.unwrap();
+        let grade_token = hub
+            .pair_status(&fingerprint, RunnerKind::Grade, "1111")
+            .await
+            .unwrap()
+            .token
+            .expect("grade token");
+        let ai_token = hub
+            .pair_status(&fingerprint, RunnerKind::Ai, "2222")
+            .await
+            .unwrap()
+            .token
+            .expect("ai token");
+        assert_ne!(grade_token, ai_token);
+        assert_eq!(
+            hub.authorize(&fingerprint, &grade_token).await.unwrap(),
+            RunnerKind::Grade
+        );
+        assert_eq!(
+            hub.authorize(&fingerprint, &ai_token).await.unwrap(),
+            RunnerKind::Ai
+        );
+        let rows = hub.list().await;
+        assert_eq!(rows.len(), 2);
+        assert!(rows.iter().all(|row| row.fingerprint == fingerprint));
+        assert!(rows.iter().all(|row| row.name == "shared"));
+        assert!(rows.iter().all(|row| row.ip == "203.0.113.9"));
+        assert!(rows.iter().all(|row| row.created_at > 0));
+        hub.rename(&fingerprint, "renamed").await.unwrap();
+        assert!(hub.list().await.iter().all(|row| row.name == "renamed"));
+        hub.remove(&fingerprint).await.unwrap();
+        assert!(hub.list().await.is_empty());
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
     async fn submit_poll_and_complete_round_trip() {
         let dir = temp_dir();
         std::fs::create_dir_all(&dir).unwrap();
         let hub = ExecutorHub::new(&dir);
         let fingerprint = "b".repeat(64);
-        hub.pair(PairRequest {
-            protocol: super::super::protocol::PROTOCOL_VERSION,
-            fingerprint: fingerprint.clone(),
-            code: "4321".to_string(),
-            name: "ai-box".to_string(),
-            kind: RunnerKind::Ai,
-            capabilities: vec!["ai.embed_texts".to_string()],
-            model_revision: None,
-        })
+        hub.pair(
+            PairRequest {
+                protocol: super::super::protocol::PROTOCOL_VERSION,
+                fingerprint: fingerprint.clone(),
+                code: "4321".to_string(),
+                name: "ai-box".to_string(),
+                kind: RunnerKind::Ai,
+                capabilities: vec!["ai.embed_texts".to_string()],
+                model_revision: None,
+            },
+            "",
+        )
         .await
         .unwrap();
         hub.trust(&fingerprint).await.unwrap();
         let token = hub
-            .pair_status(&fingerprint, "4321")
+            .pair_status(&fingerprint, RunnerKind::Ai, "4321")
             .await
             .unwrap()
             .token
@@ -872,20 +1041,23 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let hub = ExecutorHub::new(&dir);
         let fingerprint = "c".repeat(64);
-        hub.pair(PairRequest {
-            protocol: super::super::protocol::PROTOCOL_VERSION,
-            fingerprint: fingerprint.clone(),
-            code: "5678".to_string(),
-            name: "cancel-box".to_string(),
-            kind: RunnerKind::Grade,
-            capabilities: vec!["grade.preview".to_string()],
-            model_revision: None,
-        })
+        hub.pair(
+            PairRequest {
+                protocol: super::super::protocol::PROTOCOL_VERSION,
+                fingerprint: fingerprint.clone(),
+                code: "5678".to_string(),
+                name: "cancel-box".to_string(),
+                kind: RunnerKind::Grade,
+                capabilities: vec!["grade.preview".to_string()],
+                model_revision: None,
+            },
+            "",
+        )
         .await
         .unwrap();
         hub.trust(&fingerprint).await.unwrap();
         let token = hub
-            .pair_status(&fingerprint, "5678")
+            .pair_status(&fingerprint, RunnerKind::Grade, "5678")
             .await
             .unwrap()
             .token
