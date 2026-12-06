@@ -189,6 +189,7 @@ pub struct AppState {
     pub darktable_limiter: Arc<ConcurrencyLimiter>,
     pub ai_limiter: Arc<ConcurrencyLimiter>,
     pub ai_service: Arc<AiService>,
+    pub executors: Arc<crate::executor::hub::ExecutorHub>,
 }
 
 struct ConcurrencyLimiterState {
@@ -235,6 +236,18 @@ impl ConcurrencyLimiter {
             }
         });
         limiter
+    }
+
+    /// Standalone limiter for a runner process, where server settings are not
+    /// present.
+    pub fn with_limit(limit: usize) -> Arc<Self> {
+        Arc::new(Self {
+            state: std::sync::Mutex::new(ConcurrencyLimiterState {
+                limit: limit.max(1),
+                active: 0,
+            }),
+            available: Notify::new(),
+        })
     }
 
     pub async fn for_thumbnails(settings_manager: &Arc<SettingsManager>) -> Arc<Self> {

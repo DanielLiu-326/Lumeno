@@ -3670,23 +3670,23 @@ defineExpose({
               </div>
 
               <button v-if="detailFullscreen"
-                class="absolute left-5 top-1/2 -translate-y-1/2 rounded-full bg-black/50 p-3 text-white transition hover:bg-black/75"
-                :class="[detailFullscreenControlsVisible ? 'opacity-100' : 'pointer-events-none opacity-0', hasPrev ? '' : 'pointer-events-none']"
+                class="absolute left-5 top-1/2 z-30 -translate-y-1/2 rounded-full bg-black/50 p-3 text-white transition hover:bg-black/75"
+                :class="[detailFullscreenControlsVisible || imageLoading ? 'opacity-100' : 'pointer-events-none opacity-0', hasPrev ? '' : 'pointer-events-none']"
                 :disabled="!hasPrev"
                 :title="t('detail.previous')"
                 @click="showFullscreenControls(); goDetailPrev()">
                 <IconChevronLeft class="h-6 w-6" />
               </button>
               <button v-if="detailFullscreen"
-                class="absolute right-5 top-1/2 -translate-y-1/2 rounded-full bg-black/50 p-3 text-white transition hover:bg-black/75"
-                :class="[detailFullscreenControlsVisible ? 'opacity-100' : 'pointer-events-none opacity-0', hasNext ? '' : 'pointer-events-none']"
+                class="absolute right-5 top-1/2 z-30 -translate-y-1/2 rounded-full bg-black/50 p-3 text-white transition hover:bg-black/75"
+                :class="[detailFullscreenControlsVisible || imageLoading ? 'opacity-100' : 'pointer-events-none opacity-0', hasNext ? '' : 'pointer-events-none']"
                 :disabled="!hasNext"
                 :title="t('detail.next')"
                 @click="showFullscreenControls(); goDetailNext()">
                 <IconChevronRight class="h-6 w-6" />
               </button>
-              <div v-if="detailFullscreen" class="absolute right-4 top-4 flex gap-2 transition-opacity"
-                :class="detailFullscreenControlsVisible ? 'opacity-100' : 'pointer-events-none opacity-0'">
+              <div v-if="detailFullscreen" class="absolute right-4 top-4 z-30 flex gap-2 transition-opacity"
+                :class="detailFullscreenControlsVisible || imageLoading ? 'opacity-100' : 'pointer-events-none opacity-0'">
                 <button
                   class="rounded-full bg-black/50 p-2.5 text-white transition hover:bg-black/75"
                   :title="t('detail.showDetails')"

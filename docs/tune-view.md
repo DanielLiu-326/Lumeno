@@ -159,3 +159,16 @@ Rec.2020 + HLG
 ```
 
 格式、质量和尺寸仍在导出对话框选择；预览质量在设置里。Rec.2020 PQ/HLG 需要 AVIF 和 Lumeno Grade。色彩空间和曲线属于调色文档，写入 `.lumeno.json`。调色预览会跟随这个节点的输出 profile；浏览器不支持 HDR 时回退 SDR。
+
+## 远程调色执行器
+
+调色工作区仍然只打开一次会话，但手动调色可以交给同类型的 `grade` runner：
+
+- `open` 在调色 runner 在线时直接在该 runner 上解码、测光并生成首张小图，原片缓存在 `--state-dir/grade-cache`；runner 不可用时本地打开；
+- runner 为每个会话保留解码后的小帧和节点帧缓存；节点改动发送 `grade.preview`，只重跑受影响的下游节点，并返回预览、`view` 和直方图；
+- 新的一次编辑会取消旧任务；runner 每 100–200ms 查询取消状态，取消中的半成品帧不会留在下一次渲染缓存里；
+- 全尺寸预览发送 `grade.render`，结果仍落在原来的 `/api/grade/image/{rev}/{generation}/full` URL；
+- HDR 小图/全尺寸预览和 HDR 导出由 runner 编码为 AVIF；runner 缺少 AV1 编码器或失败时回退本地；
+- LUT 由主节点从资源库收集，任务里只带内容哈希 id；runner 没有时通过任务级资源接口主动拉取 cube 并缓存；
+- HDR 小图/全尺寸预览由 runner 输出 AVIF；runner 不在线、缓存丢失、LUT 收集失败或 HDR 编码失败时回退本地，不影响编辑；
+- runner 只收到已收口的照片文件、节点文档和尺寸参数，不接触会话 Cookie。

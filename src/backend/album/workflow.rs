@@ -15,7 +15,7 @@ use crate::backend::common::AppState;
 use crate::backend::files::ConflictAction;
 use crate::backend::files::UploadFiles;
 use crate::backend::i18n::{tr, trf};
-use crate::backend::tasks::{StepError, Task, TaskContext, TaskGroup, TaskStep};
+use crate::backend::tasks::{StepError, Task, TaskBase, TaskContext, TaskGroup, TaskStep};
 
 use super::helpers::{cleanup_upload_staging_sources, import_album_files, rebuild_album_index};
 use super::media::generate_album_thumbnails;
@@ -130,6 +130,27 @@ struct UploadStep {
     upload: Arc<UploadFiles>,
 }
 
+async fn mirror_progress(source: &TaskBase, target: &TaskBase) {
+    target.set_total_count(
+        source
+            .total_count
+            .load(std::sync::atomic::Ordering::Relaxed),
+    );
+    target.set_processed_count(
+        source
+            .processed_count
+            .load(std::sync::atomic::Ordering::Relaxed),
+    );
+    target.set_total_cost(source.total_cost.load(std::sync::atomic::Ordering::Relaxed));
+    target.set_processed_cost(
+        source
+            .processed_cost
+            .load(std::sync::atomic::Ordering::Relaxed),
+    );
+    let current = source.current_task.lock().await.clone();
+    target.set_cur_task(current).await;
+}
+
 #[async_trait]
 impl TaskStep for UploadStep {
     fn label(&self, locale: &str) -> String {
@@ -137,7 +158,20 @@ impl TaskStep for UploadStep {
     }
 
     async fn run(&self, ctx: &TaskContext<'_>) -> Result<(), StepError> {
-        Task::execute(self.upload.as_ref()).await;
+        let monitor = async {
+            loop {
+                tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+                mirror_progress(self.upload.base(), ctx.base).await;
+                let status = *self.upload.base().status.lock().await;
+                if status != crate::backend::tasks::TaskStatus::Pending
+                    && status != crate::backend::tasks::TaskStatus::Running
+                {
+                    break;
+                }
+            }
+        };
+        tokio::join!(Task::execute(self.upload.as_ref()), monitor);
+        mirror_progress(self.upload.base(), ctx.base).await;
         let status = *self.upload.base().status.lock().await;
         match status {
             crate::backend::tasks::TaskStatus::Failed => {

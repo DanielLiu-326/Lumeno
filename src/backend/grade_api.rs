@@ -19,19 +19,20 @@ use crate::backend::album::helpers::{albums_root, read_album_meta, sanitize_albu
 
 use crate::backend::album::decoder::{
     CpuImageDecoder, DecodeOptions, ImageDecoder, RawGradePixels, decode_raw_for_grade,
-    format_from_path,
+    format_from_path, is_raw_path,
 };
 use crate::backend::album::media::{is_image_path, resolve_photo_owner_root};
 use crate::backend::common::{
     AppError, AppState, ConcurrencyLimiter, Ctx, Token, create_response, into_host_path_safely,
 };
 use crate::backend::i18n::{RequestLocale, tr};
+use crate::executor::hub::TaskResources;
 use crate::grade::{
     CameraColor, CancelFlag, Document, FieldKind, FieldSpec, Frame, GradeNode, NodePatch,
     OutputProfile, Rgba, affected, apply_node_params, apply_saved_document, auto_exposure_ev,
     bake_view, bake_view_frame, default_params, document_json, document_with_initial_ev,
     ensure_grade_lut, fields, frame_from_camera_rgb, frame_from_image, params_json,
-    parse_camera_profile, render_cancellable, title_key, user_root_from_photo,
+    parse_camera_profile, read_grade_lut, render_cancellable, title_key, user_root_from_photo,
 };
 
 const SMALL_EDGE: u32 = crate::backend::constants::DETAIL_PREVIEW_SIZE;
@@ -77,7 +78,16 @@ struct GradeSession {
     /// Last encoded preview reused for geometry-only edits.
     last_preview: Option<PreviewImage>,
     last_preview_kind: Option<&'static str>,
-    small: Frame,
+    last_histogram: Option<Value>,
+    last_view: Option<Value>,
+    /// Runner-side cached source for manual previews, prepared once on open.
+    remote_session: String,
+    remote_ready: bool,
+    remote_prepare_started: bool,
+    remote_task: Option<uuid::Uuid>,
+    /// LUT ids already delivered to the runner for this session.
+    remote_luts: HashSet<String>,
+    small: Option<Frame>,
     small_cache: HashMap<String, std::sync::Arc<Frame>>,
     /// Original working pixels. Filled by the full-size pass, not by the fast open.
     full: Arc<Mutex<Option<Frame>>>,
@@ -157,6 +167,446 @@ pub struct FullBody {
     rev: u64,
 }
 
+/// Per-session state kept on a grade runner: decoded small frame plus the node
+/// cache. The host sends the full document with each edit; only the affected
+/// downstream nodes rerun, matching the local `GradeSession` behavior.
+pub struct ManualPreviewSession {
+    source: std::path::PathBuf,
+    raw: bool,
+    doc: Document,
+    small: Frame,
+    cache: HashMap<String, std::sync::Arc<Frame>>,
+    full_rebuild: bool,
+    quality: u8,
+    hdr_preview: bool,
+    last_used: std::time::Instant,
+}
+
+pub fn manual_preview_open(
+    source: &std::path::Path,
+    saved: Option<&Value>,
+    quality: u8,
+    hdr_preview: bool,
+    cancel: &CancelFlag,
+) -> Result<(ManualPreviewSession, Value), String> {
+    use base64::Engine;
+    let raw = is_raw_path(source);
+    let LoadedFrame {
+        frame,
+        baseline_ev,
+        camera,
+        camera_raw,
+    } = load_frame(source, raw, SMALL_EDGE)?;
+    let metered_ev = if camera_raw {
+        auto_exposure_ev(&frame, camera.as_ref().map(|color| color.to_working))
+    } else {
+        None
+    };
+    let initial_ev = initial_exposure_ev(baseline_ev, metered_ev);
+    let camera_json = camera.as_ref().map(|camera| {
+        json!({
+            "name": camera.name,
+            "to_working": camera.to_working,
+        })
+    });
+    let mut doc = document_with_initial_ev(raw, initial_ev, camera);
+    if let Some(saved) = saved.filter(|value| !value.is_null()) {
+        apply_saved_document(&mut doc, saved)?;
+    }
+    ensure_doc_luts(&doc)?;
+    let profile = preview_profile_for(&doc, hdr_preview);
+    let dirty = doc.nodes.iter().map(|node| node.id.clone()).collect();
+    let mut cache = HashMap::new();
+    let rendered = render_cancellable(&doc, &frame, &mut cache, &dirty, cancel);
+    if cancel.is_cancelled() {
+        return Err("open cancelled".to_string());
+    }
+    let Some((bytes, content_type)) =
+        preview_image(&rendered.preview, &rendered.frame, profile, quality)
+    else {
+        return Err("open preview encode failed".to_string());
+    };
+    let histogram = histogram_json(
+        &rendered.frame,
+        output_profile_for_doc(&doc).unwrap_or(profile),
+    );
+    let preview = json!({
+        "raw": raw,
+        "initial_ev": initial_ev,
+        "camera": camera_json,
+        "preview": base64::engine::general_purpose::STANDARD.encode(bytes),
+        "content_type": content_type,
+        "view": view_json(rendered.degrees, rendered.roi),
+        "histogram": histogram,
+    });
+    Ok((
+        ManualPreviewSession {
+            source: source.to_path_buf(),
+            raw,
+            doc,
+            small: frame,
+            cache,
+            full_rebuild: false,
+            quality,
+            hdr_preview,
+            last_used: std::time::Instant::now(),
+        },
+        preview,
+    ))
+}
+
+impl ManualPreviewSession {
+    pub fn preview(
+        &mut self,
+        saved: Option<&Value>,
+        node_id: Option<&str>,
+        cancel: &CancelFlag,
+    ) -> Result<Value, String> {
+        use base64::Engine;
+        self.last_used = std::time::Instant::now();
+        if let Some(saved) = saved.filter(|value| !value.is_null()) {
+            apply_saved_document(&mut self.doc, saved)?;
+        }
+        ensure_doc_luts(&self.doc)?;
+        let dirty = if self.full_rebuild {
+            self.doc.nodes.iter().map(|node| node.id.clone()).collect()
+        } else {
+            match node_id.filter(|id| !id.is_empty()) {
+                Some(id) => affected(&self.doc, id),
+                None => self.doc.nodes.iter().map(|node| node.id.clone()).collect(),
+            }
+        };
+        let profile = preview_profile_for(&self.doc, self.hdr_preview);
+        let rendered = render_cancellable(&self.doc, &self.small, &mut self.cache, &dirty, cancel);
+        if cancel.is_cancelled() {
+            return Err("preview cancelled".to_string());
+        }
+        self.full_rebuild = false;
+        let Some((bytes, content_type)) =
+            preview_image(&rendered.preview, &rendered.frame, profile, self.quality)
+        else {
+            return Err("preview encode failed".to_string());
+        };
+        Ok(json!({
+            "preview": base64::engine::general_purpose::STANDARD.encode(bytes),
+            "content_type": content_type,
+            "view": view_json(rendered.degrees, rendered.roi),
+            "histogram": histogram_json(
+                &rendered.frame,
+                output_profile_for_doc(&self.doc).unwrap_or(profile)
+            ),
+        }))
+    }
+
+    pub fn cache_reset(&mut self) {
+        self.cache.clear();
+        self.full_rebuild = true;
+    }
+
+    pub fn last_used(&self) -> std::time::Instant {
+        self.last_used
+    }
+
+    pub fn source(&self) -> &std::path::Path {
+        &self.source
+    }
+
+    pub fn raw(&self) -> bool {
+        self.raw
+    }
+
+    pub fn quality(&self) -> u8 {
+        self.quality
+    }
+}
+
+fn ensure_doc_luts(doc: &Document) -> Result<(), String> {
+    for node in &doc.nodes {
+        if node.id != "lut" || !node.enabled {
+            continue;
+        }
+        let id = params_json(node)
+            .get("lut")
+            .and_then(Value::as_str)
+            .unwrap_or("")
+            .to_string();
+        if !id.is_empty() && crate::grade::cube::lookup_lut(&id).is_none() {
+            return Err("LUT resource was not installed on this renderer".to_string());
+        }
+    }
+    Ok(())
+}
+
+async fn cancel_remote_task(cfg: &AppState, arc: &Arc<Mutex<GradeSession>>) {
+    let id = {
+        let mut session = arc.lock().unwrap_or_else(|err| err.into_inner());
+        session.remote_task.take()
+    };
+    if let Some(id) = id {
+        cfg.executors.cancel(id).await;
+    }
+}
+
+fn start_remote_grade_prepare(cfg: Arc<AppState>, rev: u64, source: std::path::PathBuf) {
+    tokio::spawn(async move {
+        if !cfg
+            .executors
+            .should_offload(crate::executor::protocol::RunnerKind::Grade)
+            .await
+        {
+            return;
+        }
+        let (session, quality, hdr_preview) = {
+            let Some(arc) = SESSIONS
+                .lock()
+                .unwrap_or_else(|err| err.into_inner())
+                .get(&rev)
+                .cloned()
+            else {
+                return;
+            };
+            let mut guard = arc.lock().unwrap_or_else(|err| err.into_inner());
+            if guard.remote_prepare_started {
+                return;
+            }
+            guard.remote_prepare_started = true;
+            (
+                guard.remote_session.clone(),
+                guard.preview_quality,
+                guard.hdr_preview,
+            )
+        };
+        let document = read_grade_sidecar(&source);
+        let lut_resources = match grade_lut_resources(&source, document.as_ref()) {
+            Ok(resources) => resources,
+            Err(error) => {
+                eprintln!("[executor] manual grade prepare cannot collect LUT: {error}");
+                if let Some(arc) = SESSIONS
+                    .lock()
+                    .unwrap_or_else(|err| err.into_inner())
+                    .get(&rev)
+                    .cloned()
+                {
+                    arc.lock()
+                        .unwrap_or_else(|err| err.into_inner())
+                        .remote_prepare_started = false;
+                }
+                return;
+            }
+        };
+        let luts = lut_resources.payload;
+        let resources = lut_resources.task;
+        let lut_ids: Vec<String> = luts
+            .iter()
+            .filter_map(|lut| lut.get("id").and_then(Value::as_str).map(str::to_string))
+            .collect();
+        eprintln!(
+            "[executor] preparing manual grade session={} source={}",
+            session,
+            source
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("photo")
+        );
+        let result = cfg
+            .executors
+            .submit_with_resources(
+                crate::executor::protocol::RunnerKind::Grade,
+                "grade.prepare".to_string(),
+                json!({
+                    "session": session,
+                    "document": document,
+                    "luts": luts,
+                    "quality": quality,
+                    "hdr_preview": hdr_preview,
+                }),
+                Some(source.clone()),
+                resources,
+            )
+            .await;
+        let Some(arc) = SESSIONS
+            .lock()
+            .unwrap_or_else(|err| err.into_inner())
+            .get(&rev)
+            .cloned()
+        else {
+            return;
+        };
+        let mut guard = arc.lock().unwrap_or_else(|err| err.into_inner());
+        match result {
+            Ok(_) => {
+                guard.remote_ready = true;
+                guard.remote_luts.extend(lut_ids);
+                eprintln!("[executor] manual grade session ready session={session}");
+            }
+            Err(error) => {
+                guard.remote_prepare_started = false;
+                eprintln!("[executor] manual grade prepare failed session={session}: {error}");
+            }
+        }
+    });
+}
+
+async fn try_remote_open(
+    cfg: &Arc<AppState>,
+    token: &str,
+    locale: &str,
+    raw: bool,
+    writable: bool,
+    source: &std::path::Path,
+    preview_quality: u8,
+    hdr_preview: bool,
+) -> Result<Option<Json<Value>>, AppError> {
+    if !cfg
+        .executors
+        .should_offload(crate::executor::protocol::RunnerKind::Grade)
+        .await
+    {
+        return Ok(None);
+    }
+    let saved = read_grade_sidecar(source);
+    let lut_resources = match grade_lut_resources(source, saved.as_ref()) {
+        Ok(resources) => resources,
+        Err(error) => {
+            eprintln!("[executor] manual grade open cannot collect LUT: {error}");
+            return Ok(None);
+        }
+    };
+    let luts = lut_resources.payload;
+    let resources = lut_resources.task;
+    let lut_ids: HashSet<String> = luts
+        .iter()
+        .filter_map(|lut| lut.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    let rev = REVS.fetch_add(1, Ordering::Relaxed);
+    let session_id = format!("grade-{rev}");
+    let payload = json!({
+        "session": session_id,
+        "document": saved,
+        "luts": luts,
+        "quality": preview_quality,
+        "hdr_preview": hdr_preview,
+        "manual_open": true,
+    });
+    eprintln!(
+        "[executor] manual grade open session={} source={}",
+        session_id,
+        source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("photo")
+    );
+    let result = cfg
+        .executors
+        .submit_with_resources(
+            crate::executor::protocol::RunnerKind::Grade,
+            "grade.open".to_string(),
+            payload,
+            Some(source.to_path_buf()),
+            resources,
+        )
+        .await;
+    let value: Value = match result {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("[executor] manual grade open invalid result: {error}");
+                return Ok(None);
+            }
+        },
+        Err(error) => {
+            eprintln!("[executor] manual grade open failed, falling back locally: {error}");
+            return Ok(None);
+        }
+    };
+    let initial_ev = value
+        .get("initial_ev")
+        .and_then(Value::as_f64)
+        .map(|v| v as f32);
+    let camera = value.get("camera").and_then(|camera| {
+        let name = camera.get("name").and_then(Value::as_str)?.to_string();
+        let values = camera.get("to_working")?.as_array()?;
+        let mut matrix = [0.0f32; 9];
+        for (index, slot) in matrix.iter_mut().enumerate() {
+            *slot = values.get(index)?.as_f64()? as f32;
+        }
+        Some(CameraColor {
+            name,
+            to_working: matrix,
+        })
+    });
+    let mut doc = document_with_initial_ev(raw, initial_ev, camera);
+    if let Some(saved) = read_grade_sidecar(source).as_ref() {
+        if apply_saved_document(&mut doc, saved).is_err() {
+            return Ok(None);
+        }
+    }
+    use base64::Engine;
+    let Some(bytes) = value
+        .get("preview")
+        .and_then(Value::as_str)
+        .and_then(|text| base64::engine::general_purpose::STANDARD.decode(text).ok())
+    else {
+        return Ok(None);
+    };
+    let content_type = match value.get("content_type").and_then(Value::as_str) {
+        Some("image/avif") => "image/avif",
+        _ => "image/jpeg",
+    };
+    let view = value.get("view").cloned().unwrap_or(Value::Null);
+    let histogram = value.get("histogram").cloned().unwrap_or(Value::Null);
+    let preview_profile = preview_profile_for(&doc, hdr_preview);
+    let preview = PreviewImage {
+        bytes: Bytes::from(bytes),
+        content_type,
+    };
+    let mut session = GradeSession {
+        token: token.to_string(),
+        rev,
+        last_used: std::time::Instant::now(),
+        edit_gen: 1,
+        doc,
+        path: source.to_path_buf(),
+        writable,
+        raw,
+        preview_quality,
+        preview_profile,
+        hdr_preview,
+        preview_images: HashMap::new(),
+        last_preview: Some(preview.clone()),
+        last_preview_kind: Some("small"),
+        last_histogram: Some(histogram.clone()),
+        last_view: Some(view.clone()),
+        remote_session: session_id,
+        remote_ready: true,
+        remote_prepare_started: true,
+        remote_task: None,
+        remote_luts: lut_ids,
+        small: None,
+        small_cache: HashMap::new(),
+        full: Arc::new(Mutex::new(None)),
+        full_cache: HashMap::new(),
+        job_seq: 0,
+        inflight: Vec::new(),
+    };
+    session
+        .preview_images
+        .insert(format!("{}:small", session.edit_gen), preview);
+    let payload = json!({
+        "rev": rev,
+        "nodes": nodes_json(locale, &session.doc),
+        "raw": raw,
+        "writable": writable,
+        "hdr_preview": preview_profile.is_hdr(),
+        "executor": "remote",
+    });
+    let mut map = SESSIONS.lock().unwrap_or_else(|err| err.into_inner());
+    map.insert(rev, Arc::new(Mutex::new(session)));
+    evict_sessions(&mut map, rev, token);
+    eprintln!("[executor] manual grade open completed session=grade-{rev} generation=1");
+    Ok(Some(create_response(true, "", 0, Some(payload))))
+}
+
 pub async fn api_grade_open(
     ctx: Ctx,
     Extension(cfg): Extension<Arc<AppState>>,
@@ -181,6 +631,21 @@ pub async fn api_grade_open(
         locale.as_str(),
     )
     .await?;
+    let remote_source = source.as_path().to_path_buf();
+    if let Some(remote) = try_remote_open(
+        &cfg,
+        &ctx.token.0,
+        locale.as_str(),
+        raw,
+        writable,
+        source.as_path(),
+        preview_quality,
+        hdr_preview,
+    )
+    .await?
+    {
+        return Ok(remote);
+    }
     let _permit = cfg.darktable_limiter.acquire().await;
     let opened = tokio::task::spawn_blocking(move || {
         let LoadedFrame {
@@ -211,6 +676,9 @@ pub async fn api_grade_open(
     .await
     .map_err(|error| AppError::Unknown(error.to_string()))?
     .map_err(AppError::BadRequest)?;
+    if let Some(rev) = opened.get("rev").and_then(Value::as_u64) {
+        start_remote_grade_prepare(Arc::clone(&cfg), rev, remote_source);
+    }
     Ok(create_response(
         true,
         &tr(locale.as_str(), "response.ok"),
@@ -219,17 +687,480 @@ pub async fn api_grade_open(
     ))
 }
 
+struct RemoteTaskGuard {
+    hub: Arc<crate::executor::hub::ExecutorHub>,
+    id: uuid::Uuid,
+    armed: bool,
+}
+
+impl RemoteTaskGuard {
+    fn new(hub: Arc<crate::executor::hub::ExecutorHub>, id: uuid::Uuid) -> Self {
+        Self {
+            hub,
+            id,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for RemoteTaskGuard {
+    fn drop(&mut self) {
+        if !self.armed {
+            return;
+        }
+        let Ok(handle) = tokio::runtime::Handle::try_current() else {
+            return;
+        };
+        let hub = Arc::clone(&self.hub);
+        let id = self.id;
+        handle.spawn(async move {
+            hub.cancel(id).await;
+        });
+    }
+}
+
+async fn try_remote_initial_preview(
+    cfg: &Arc<AppState>,
+    token: &Token,
+    rev: u64,
+) -> Result<Option<Json<Value>>, AppError> {
+    let arc = match lock_session(token.0.as_str(), rev) {
+        Ok(arc) => arc,
+        Err(_) => return Ok(None),
+    };
+    // Opening returns before the source upload finishes. Give an in-flight
+    // prepare task a short window so the first visible preview can still be
+    // rendered by the runner; if it cannot, the local path below is unchanged.
+    let prepare_started = {
+        let session = arc.lock().unwrap_or_else(|err| err.into_inner());
+        session.remote_prepare_started || session.remote_ready
+    };
+    if !prepare_started {
+        return Ok(None);
+    }
+    for _ in 0..100 {
+        let ready = {
+            let session = arc.lock().unwrap_or_else(|err| err.into_inner());
+            session.remote_ready
+        };
+        if ready {
+            break;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    }
+    let (session_id, document, generation, quality, source) = {
+        let session = arc.lock().unwrap_or_else(|err| err.into_inner());
+        if !session.remote_ready {
+            return Ok(None);
+        }
+        if session.last_preview_kind == Some("small")
+            && session
+                .preview_images
+                .contains_key(&format!("{}:small", session.edit_gen))
+            && let (Some(view), Some(histogram)) =
+                (session.last_view.clone(), session.last_histogram.clone())
+        {
+            let generation = session.edit_gen;
+            let hdr = session.preview_profile.is_hdr();
+            return Ok(Some(create_response(
+                true,
+                "",
+                0,
+                Some(json!({
+                    "rev": rev,
+                    "preview": format!("/api/grade/image/{rev}/{generation}/small"),
+                    "view": view,
+                    "hdr_preview": hdr,
+                    "histogram": histogram,
+                    "executor": "remote",
+                })),
+            )));
+        }
+        (
+            session.remote_session.clone(),
+            document_json(&session.doc),
+            session.edit_gen,
+            session.preview_quality,
+            session.path.clone(),
+        )
+    };
+    let payload = json!({
+        "session": session_id,
+        "document": document,
+        "max_edge": SMALL_EDGE,
+        "quality": quality,
+        "manual_preview": true,
+    });
+    eprintln!(
+        "[executor] manual grade initial preview session={} source={}",
+        session_id,
+        source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("photo")
+    );
+    let pending = cfg
+        .executors
+        .start_task(
+            crate::executor::protocol::RunnerKind::Grade,
+            "grade.preview".to_string(),
+            payload,
+            None,
+        )
+        .await;
+    let pending = match pending {
+        Ok(pending) => pending,
+        Err(error) => {
+            eprintln!("[executor] manual preview could not start: {error}");
+            return Ok(None);
+        }
+    };
+    let task_id = pending.id;
+    let mut guard = RemoteTaskGuard::new(Arc::clone(&cfg.executors), task_id);
+    {
+        let mut session = arc.lock().unwrap_or_else(|err| err.into_inner());
+        session.remote_task = Some(task_id);
+    }
+    let result = pending.wait().await;
+    guard.disarm();
+    {
+        let mut session = arc.lock().unwrap_or_else(|err| err.into_inner());
+        if session.remote_task == Some(task_id) {
+            session.remote_task = None;
+        }
+    }
+    let value: Value = match result {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("[executor] initial preview invalid result: {error}");
+                return Ok(None);
+            }
+        },
+        Err(error) => {
+            eprintln!("[executor] initial preview failed, falling back locally: {error}");
+            if error == "task cancelled" {
+                return Ok(Some(create_response(
+                    true,
+                    "",
+                    0,
+                    Some(json!({ "rev": rev, "superseded": true })),
+                )));
+            }
+            return Ok(None);
+        }
+    };
+    use base64::Engine;
+    let Some(bytes) = value
+        .get("preview")
+        .and_then(Value::as_str)
+        .and_then(|text| base64::engine::general_purpose::STANDARD.decode(text).ok())
+    else {
+        return Ok(None);
+    };
+    let content_type = match value.get("content_type").and_then(Value::as_str) {
+        Some("image/avif") => "image/avif",
+        _ => "image/jpeg",
+    };
+    let view = value.get("view").cloned().unwrap_or(Value::Null);
+    let histogram = value.get("histogram").cloned().unwrap_or(Value::Null);
+    let mut session = arc.lock().unwrap_or_else(|err| err.into_inner());
+    if session.edit_gen != generation || session.rev != rev {
+        return Ok(Some(create_response(
+            true,
+            "",
+            0,
+            Some(json!({ "rev": rev, "superseded": true })),
+        )));
+    }
+    let key = format!("{generation}:small");
+    let generation_prefix = format!("{generation}:");
+    session
+        .preview_images
+        .retain(|key, _| key.starts_with(&generation_prefix));
+    let preview = PreviewImage {
+        bytes: Bytes::from(bytes),
+        content_type,
+    };
+    session.preview_images.insert(key, preview.clone());
+    session.last_preview = Some(preview);
+    session.last_preview_kind = Some("small");
+    session.last_histogram = Some(histogram.clone());
+    session.last_view = Some(view.clone());
+    eprintln!(
+        "[executor] manual grade initial preview completed session={} generation={}",
+        session_id, generation
+    );
+    Ok(Some(create_response(
+        true,
+        "",
+        0,
+        Some(json!({
+            "rev": rev,
+            "preview": format!("/api/grade/image/{rev}/{generation}/small"),
+            "view": view,
+            "hdr_preview": session.preview_profile.is_hdr(),
+            "histogram": histogram,
+            "executor": "remote",
+        })),
+    )))
+}
+
 pub async fn api_grade_preview(
     ctx: Ctx,
     Extension(cfg): Extension<Arc<AppState>>,
     Json(body): Json<FullBody>,
 ) -> Result<Json<Value>, AppError> {
+    if let Some(remote) = try_remote_initial_preview(&cfg, &ctx.token, body.rev).await? {
+        return Ok(remote);
+    }
     let token_key = ctx.token.0.clone();
     let locale_code = ctx.locale.clone();
     let prepared = tokio::task::spawn_blocking(move || prepare_preview(token_key, body.rev))
         .await
         .map_err(|error| AppError::Unknown(error.to_string()))?;
     render_claimed(cfg, &locale_code, prepared).await
+}
+
+async fn try_remote_patch(
+    cfg: &Arc<AppState>,
+    token: &Token,
+    body: &NodeBody,
+    locale: &str,
+) -> Result<Option<Json<Value>>, AppError> {
+    let arc = match lock_session(token.0.as_str(), body.rev) {
+        Ok(arc) => arc,
+        Err(_) => return Ok(None),
+    };
+    let (session_id, document, generation, quality, source, prepare_started) = {
+        let mut session = arc.lock().unwrap_or_else(|err| err.into_inner());
+        if !session.remote_ready {
+            let started = session.remote_prepare_started;
+            drop(session);
+            if !started {
+                start_remote_grade_prepare(
+                    Arc::clone(cfg),
+                    body.rev,
+                    match lock_session(token.0.as_str(), body.rev) {
+                        Ok(arc) => arc
+                            .lock()
+                            .unwrap_or_else(|err| err.into_inner())
+                            .path
+                            .clone(),
+                        Err(_) => return Ok(None),
+                    },
+                );
+            }
+            return Ok(None);
+        }
+        if apply_node_params(
+            &mut session.doc,
+            &NodePatch {
+                id: body.id.clone(),
+                enabled: body.enabled,
+                params: body.params.clone(),
+            },
+        )
+        .is_err()
+        {
+            return Ok(None);
+        }
+        let dirty = affected(&session.doc, &body.id);
+        for id in &dirty {
+            session.full_cache.remove(id);
+        }
+        // The remote frame is authoritative now; a later local fallback must
+        // rebuild rather than reuse the pre-remote cache.
+        session.small_cache.clear();
+        session.preview_profile = preview_profile_for(&session.doc, session.hdr_preview);
+        session.edit_gen = session.edit_gen.wrapping_add(1);
+        let job = session.claim(RenderKind::Incremental);
+        session.finish_job(job.id);
+        (
+            session.remote_session.clone(),
+            document_json(&session.doc),
+            session.edit_gen,
+            session.preview_quality,
+            session.path.clone(),
+            true,
+        )
+    };
+    let _ = prepare_started;
+    cancel_remote_task(cfg, &arc).await;
+    let lut_resources = match grade_lut_resources(&source, Some(&document)) {
+        Ok(resources) => resources,
+        Err(error) => {
+            eprintln!("[executor] manual preview cannot collect LUT: {error}");
+            return Ok(None);
+        }
+    };
+    let all_luts = lut_resources.payload;
+    let all_resources = lut_resources.task;
+    let pending_luts = {
+        let session = arc.lock().unwrap_or_else(|err| err.into_inner());
+        all_luts
+            .into_iter()
+            .filter(|lut| {
+                lut.get("id")
+                    .and_then(Value::as_str)
+                    .is_none_or(|id| !session.remote_luts.contains(id))
+            })
+            .collect::<Vec<_>>()
+    };
+    let sent_luts: Vec<String> = pending_luts
+        .iter()
+        .filter_map(|lut| lut.get("id").and_then(Value::as_str).map(str::to_string))
+        .collect();
+    let resources = if pending_luts.is_empty() {
+        None
+    } else {
+        all_resources
+    };
+    let payload = json!({
+        "session": session_id,
+        "document": document,
+        "luts": pending_luts,
+        "max_edge": SMALL_EDGE,
+        "quality": quality,
+        "node": body.id,
+        "manual_preview": true,
+    });
+    eprintln!(
+        "[executor] manual grade preview session={} source={}",
+        session_id,
+        source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("photo")
+    );
+    cancel_remote_task(cfg, &arc).await;
+    let pending = cfg
+        .executors
+        .start_task_with_resources(
+            crate::executor::protocol::RunnerKind::Grade,
+            "grade.preview".to_string(),
+            payload,
+            None,
+            resources,
+        )
+        .await;
+    let pending = match pending {
+        Ok(pending) => pending,
+        Err(error) => {
+            eprintln!("[executor] manual preview could not start: {error}");
+            return Ok(None);
+        }
+    };
+    let task_id = pending.id;
+    let mut guard = RemoteTaskGuard::new(Arc::clone(&cfg.executors), task_id);
+    {
+        let mut session = arc.lock().unwrap_or_else(|err| err.into_inner());
+        session.remote_task = Some(task_id);
+    }
+    let result = pending.wait().await;
+    guard.disarm();
+    {
+        let mut session = arc.lock().unwrap_or_else(|err| err.into_inner());
+        if session.remote_task == Some(task_id) {
+            session.remote_task = None;
+        }
+    }
+    let value: Value = match result {
+        Ok(bytes) => match serde_json::from_slice(&bytes) {
+            Ok(value) => value,
+            Err(error) => {
+                eprintln!("[executor] manual preview invalid result: {error}");
+                return Ok(None);
+            }
+        },
+        Err(error) => {
+            eprintln!("[executor] manual preview failed, falling back locally: {error}");
+            if error == "task cancelled" {
+                return Ok(Some(create_response(
+                    true,
+                    "",
+                    0,
+                    Some(json!({ "rev": body.rev, "superseded": true })),
+                )));
+            }
+            let mut session = arc.lock().unwrap_or_else(|err| err.into_inner());
+            session.remote_ready = false;
+            session.remote_prepare_started = false;
+            session.remote_luts.clear();
+            return Ok(None);
+        }
+    };
+    use base64::Engine;
+    let Some(bytes) = value
+        .get("preview")
+        .and_then(Value::as_str)
+        .and_then(|text| base64::engine::general_purpose::STANDARD.decode(text).ok())
+    else {
+        eprintln!("[executor] manual preview result has no image");
+        return Ok(None);
+    };
+    let content_type = match value.get("content_type").and_then(Value::as_str) {
+        Some("image/avif") => "image/avif",
+        _ => "image/jpeg",
+    };
+    let view = value.get("view").cloned().unwrap_or(Value::Null);
+    let histogram = value.get("histogram").cloned().unwrap_or(Value::Null);
+    let mut session = arc.lock().unwrap_or_else(|err| err.into_inner());
+    if session.edit_gen != generation || session.rev != body.rev {
+        return Ok(Some(create_response(
+            true,
+            "",
+            0,
+            Some(json!({ "rev": body.rev, "superseded": true })),
+        )));
+    }
+    if session.writable {
+        let _ = write_grade_sidecar(&session.path, &session.doc);
+    }
+    session.remote_luts.extend(sent_luts);
+    let key = format!("{generation}:small");
+    let generation_prefix = format!("{generation}:");
+    session
+        .preview_images
+        .retain(|key, _| key.starts_with(&generation_prefix));
+    let preview = PreviewImage {
+        bytes: Bytes::from(bytes),
+        content_type,
+    };
+    session.preview_images.insert(key, preview.clone());
+    session.last_preview = Some(preview);
+    session.last_preview_kind = Some("small");
+    session.last_histogram = Some(histogram.clone());
+    session.last_view = Some(view.clone());
+    let node = session
+        .doc
+        .nodes
+        .iter()
+        .find(|node| node.id == body.id)
+        .map(|node| node_json(locale, node))
+        .unwrap_or(Value::Null);
+    eprintln!(
+        "[executor] manual grade preview completed session={} generation={}",
+        session_id, generation
+    );
+    Ok(Some(create_response(
+        true,
+        "",
+        0,
+        Some(json!({
+            "rev": body.rev,
+            "node": node,
+            "preview": format!("/api/grade/image/{}/{}/small", body.rev, generation),
+            "view": view,
+            "hdr_preview": session.preview_profile.is_hdr(),
+            "histogram": histogram,
+            "executor": "remote",
+        })),
+    )))
 }
 
 pub async fn api_grade_node(
@@ -241,9 +1172,13 @@ pub async fn api_grade_node(
     let Some(_) = cfg.get_session_and_root(&token).await else {
         return Err(AppError::unauthorized(locale.as_str()));
     };
+    if let Some(remote) = try_remote_patch(&cfg, &token, &body, locale.as_str()).await? {
+        return Ok(remote);
+    }
     let locale_code = locale.as_str().to_string();
     let token_key = token.0.clone();
     let locale_for_job = locale_code.clone();
+    let body = body;
     let prepared =
         tokio::task::spawn_blocking(move || prepare_patch(token_key, locale_for_job, body))
             .await
@@ -251,11 +1186,170 @@ pub async fn api_grade_node(
     render_claimed(cfg, &locale_code, prepared).await
 }
 
+/// Remote full-size preview for the manual grade workspace. Small interactive
+/// previews stay local; the expensive full render is dispatched to a grade
+/// runner and decoded back into the same preview URL contract.
+async fn try_remote_full(
+    cfg: &AppState,
+    token: &Token,
+    rev: u64,
+) -> Result<Option<Json<Value>>, AppError> {
+    let arc = match lock_session(token.0.as_str(), rev) {
+        Ok(arc) => arc,
+        Err(_) => return Ok(None),
+    };
+    let (source, doc, generation, histogram, view, preview_profile) = {
+        let session = arc.lock().unwrap_or_else(|err| err.into_inner());
+        let Some(histogram) = session.last_histogram.clone() else {
+            return Ok(None);
+        };
+        let Some(view) = session.last_view.clone() else {
+            return Ok(None);
+        };
+        (
+            session.path.clone(),
+            document_json(&session.doc),
+            session.edit_gen,
+            histogram,
+            view,
+            session.preview_profile,
+        )
+    };
+    if !cfg
+        .executors
+        .should_offload(crate::executor::protocol::RunnerKind::Grade)
+        .await
+    {
+        return Ok(None);
+    }
+    let local = cfg
+        .executors
+        .local_priority(crate::executor::protocol::RunnerKind::Grade)
+        .await;
+    let remote = cfg
+        .executors
+        .best_remote_priority(crate::executor::protocol::RunnerKind::Grade)
+        .await;
+    eprintln!(
+        "[executor] manual grade full checks source={} local_priority={} remote_priority={:?}",
+        source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("photo"),
+        local,
+        remote
+    );
+    let hdr = preview_profile.is_hdr();
+    let lut_resources = match grade_lut_resources(&source, Some(&doc)) {
+        Ok(resources) => resources,
+        Err(error) => {
+            eprintln!("[executor] manual full cannot collect LUT: {error}");
+            return Ok(None);
+        }
+    };
+    let luts = lut_resources.payload;
+    let resources = lut_resources.task;
+    let payload = json!({
+        "format": if hdr { "avif" } else { "jpg" },
+        "quality": 92,
+        "max_width": 0,
+        "document": doc,
+        "luts": luts,
+        "manual_preview": true,
+    });
+    cancel_remote_task(cfg, &arc).await;
+    let pending = match cfg
+        .executors
+        .start_task_with_resources(
+            crate::executor::protocol::RunnerKind::Grade,
+            "grade.render".to_string(),
+            payload,
+            Some(source.clone()),
+            resources,
+        )
+        .await
+    {
+        Ok(pending) => pending,
+        Err(error) => {
+            eprintln!("[executor] manual full could not start: {error}");
+            return Ok(None);
+        }
+    };
+    let task_id = pending.id;
+    let mut guard = RemoteTaskGuard::new(Arc::clone(&cfg.executors), task_id);
+    {
+        let mut session = arc.lock().unwrap_or_else(|err| err.into_inner());
+        session.remote_task = Some(task_id);
+    }
+    let result = pending.wait().await;
+    guard.disarm();
+    {
+        let mut session = arc.lock().unwrap_or_else(|err| err.into_inner());
+        if session.remote_task == Some(task_id) {
+            session.remote_task = None;
+        }
+    }
+    let bytes = match result {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            eprintln!("[executor] manual full failed, falling back locally: {error}");
+            if error == "task cancelled" {
+                return Ok(Some(create_response(
+                    true,
+                    "",
+                    0,
+                    Some(json!({ "rev": rev, "superseded": true })),
+                )));
+            }
+            return Ok(None);
+        }
+    };
+    let mut session = arc.lock().unwrap_or_else(|err| err.into_inner());
+    if session.edit_gen != generation || session.rev != rev {
+        return Ok(None);
+    }
+    let generation_prefix = format!("{generation}:");
+    session
+        .preview_images
+        .retain(|key, _| key.starts_with(&generation_prefix));
+    session.preview_images.insert(
+        format!("{generation}:full"),
+        PreviewImage {
+            bytes: Bytes::from(bytes),
+            content_type: if hdr { "image/avif" } else { "image/jpeg" },
+        },
+    );
+    eprintln!(
+        "[executor] manual grade full completed source={} generation={}",
+        source
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("photo"),
+        generation
+    );
+    Ok(Some(create_response(
+        true,
+        "",
+        0,
+        Some(json!({
+            "rev": rev,
+            "preview": format!("/api/grade/image/{rev}/{generation}/full"),
+            "view": view,
+            "hdr_preview": hdr,
+            "histogram": histogram,
+            "executor": "remote",
+        })),
+    )))
+}
+
 pub async fn api_grade_full(
     ctx: Ctx,
     Extension(cfg): Extension<Arc<AppState>>,
     Json(body): Json<FullBody>,
 ) -> Result<Json<Value>, AppError> {
+    if let Some(remote) = try_remote_full(&cfg, &ctx.token, body.rev).await? {
+        return Ok(remote);
+    }
     let token_key = ctx.token.0.clone();
     let locale_code = ctx.locale.clone();
     let prepared = tokio::task::spawn_blocking(move || prepare_full(token_key, body.rev))
@@ -395,7 +1489,14 @@ fn open_session(
         preview_images: HashMap::new(),
         last_preview: None,
         last_preview_kind: None,
-        small: source.duplicate(),
+        last_histogram: None,
+        last_view: None,
+        remote_session: format!("grade-{rev}"),
+        remote_ready: false,
+        remote_prepare_started: false,
+        remote_task: None,
+        remote_luts: HashSet::new(),
+        small: Some(source.duplicate()),
         small_cache: HashMap::new(),
         full: Arc::new(Mutex::new(None)),
         full_cache: HashMap::new(),
@@ -503,6 +1604,15 @@ impl Drop for Prepared {
     }
 }
 
+fn small_frame(session: &mut GradeSession) -> Result<Frame, String> {
+    if let Some(frame) = &session.small {
+        return Ok(frame.duplicate());
+    }
+    let loaded = load_frame(&session.path, session.raw, SMALL_EDGE)?;
+    session.small = Some(loaded.frame.duplicate());
+    Ok(loaded.frame)
+}
+
 fn prepare_preview(token: String, rev: u64) -> Result<Prepared, String> {
     let arc = lock_session(&token, rev)?;
     let mut session = arc.lock().unwrap_or_else(|err| err.into_inner());
@@ -511,7 +1621,7 @@ fn prepare_preview(token: String, rev: u64) -> Result<Prepared, String> {
     let prepared = Prepared {
         rev: session.rev,
         generation: session.edit_gen,
-        source: Some(session.small.duplicate()),
+        source: Some(small_frame(&mut session)?),
         cache: HashMap::new(),
         dirty: doc.nodes.iter().map(|node| node.id.clone()).collect(),
         kind: RenderKind::Preview,
@@ -555,7 +1665,7 @@ fn prepare_patch(token: String, locale: String, body: NodeBody) -> Result<Prepar
         generation: session.edit_gen,
         geometry_only,
         doc: session.doc.clone(),
-        source: Some(session.small.duplicate()),
+        source: Some(small_frame(&mut session)?),
         cache: session.small_cache.clone(),
         dirty,
         kind: RenderKind::Incremental,
@@ -663,7 +1773,62 @@ fn grade_sidecar(photo: &std::path::Path) -> Option<std::path::PathBuf> {
     Some(sidecar)
 }
 
-fn read_grade_sidecar(photo: &std::path::Path) -> Option<Value> {
+/// Collect LUT ids and the task-scoped resource root. The renderer pulls the
+/// cube itself from the authenticated task resource endpoint; only ids travel
+/// in the task payload.
+pub(crate) struct GradeLutResources {
+    pub payload: Vec<Value>,
+    pub task: Option<TaskResources>,
+}
+
+pub(crate) fn grade_lut_resources(
+    photo: &std::path::Path,
+    document: Option<&Value>,
+) -> Result<GradeLutResources, String> {
+    let Some(document) = document else {
+        return Ok(GradeLutResources {
+            payload: Vec::new(),
+            task: None,
+        });
+    };
+    let Some(nodes) = document.get("nodes").and_then(Value::as_array) else {
+        return Ok(GradeLutResources {
+            payload: Vec::new(),
+            task: None,
+        });
+    };
+    let Some(node) = nodes.iter().find(|node| {
+        node.get("id").and_then(Value::as_str) == Some("lut")
+            && node.get("enabled").and_then(Value::as_bool).unwrap_or(true)
+    }) else {
+        return Ok(GradeLutResources {
+            payload: Vec::new(),
+            task: None,
+        });
+    };
+    let Some(id) = node
+        .get("params")
+        .and_then(|params| params.get("lut"))
+        .and_then(Value::as_str)
+        .filter(|id| !id.is_empty())
+    else {
+        return Ok(GradeLutResources {
+            payload: Vec::new(),
+            task: None,
+        });
+    };
+    let root = user_root_from_photo(photo).ok_or_else(|| "LUT user root not found".to_string())?;
+    // Fail before dispatching if the cube disappeared from the library.
+    read_grade_lut(&root, id).map_err(|error| error.to_string())?;
+    let mut luts = HashSet::new();
+    luts.insert(id.to_string());
+    Ok(GradeLutResources {
+        payload: vec![json!({ "id": id })],
+        task: Some(TaskResources { root, luts }),
+    })
+}
+
+pub(crate) fn read_grade_sidecar(photo: &std::path::Path) -> Option<Value> {
     let path = grade_sidecar(photo)?;
     let meta = std::fs::symlink_metadata(&path).ok()?;
     if meta.file_type().is_symlink() {
@@ -828,6 +1993,8 @@ fn execute_prepared(mut prepared: Prepared) -> Result<Value, String> {
         session.rev, generation, preview_kind
     );
     let view = view_json(rendered.degrees, rendered.roi);
+    session.last_histogram = Some(histogram.clone());
+    session.last_view = Some(view.clone());
     if kind == RenderKind::Full {
         session.full_cache = cache;
         return Ok(json!({
@@ -1011,6 +2178,21 @@ pub async fn render_grade_export(
     quality: u32,
     max_width: u32,
 ) -> Result<Vec<u8>, AppError> {
+    let saved = read_grade_sidecar(source);
+    render_grade_export_with_saved(limiter, source, out_ext, quality, max_width, saved).await
+}
+
+/// Same renderer, but the caller supplies the serialized grade document. Used
+/// by remote runners, which receive the document in the task payload and do not
+/// have the photo's sidecar on disk.
+pub async fn render_grade_export_with_saved(
+    limiter: &Arc<ConcurrencyLimiter>,
+    source: &std::path::Path,
+    out_ext: &str,
+    quality: u32,
+    max_width: u32,
+    saved: Option<Value>,
+) -> Result<Vec<u8>, AppError> {
     let max_width = max_width.min(16_384);
     let raw = format_from_path(source)
         .ok()
@@ -1032,8 +2214,8 @@ pub async fn render_grade_export(
         };
         let initial_ev = initial_exposure_ev(baseline_ev, metered_ev);
         let mut doc = document_with_initial_ev(raw, initial_ev, camera);
-        if let Some(saved) = read_grade_sidecar(&source) {
-            let _ = apply_saved_document(&mut doc, &saved);
+        if let Some(saved) = saved.as_ref() {
+            let _ = apply_saved_document(&mut doc, saved);
         }
         let output = output_profile_for_doc(&doc).map_err(AppError::Unknown)?;
         bind_lut_for_photo(&source, &doc).map_err(AppError::Unknown)?;
@@ -1293,6 +2475,7 @@ pub struct CloseBody {
 
 pub async fn api_grade_close(
     ctx: Ctx,
+    Extension(cfg): Extension<Arc<AppState>>,
     Json(body): Json<CloseBody>,
 ) -> Result<Json<Value>, AppError> {
     let token = ctx.token.0.clone();
@@ -1315,6 +2498,18 @@ pub async fn api_grade_close(
         }
     }
     sessions.remove(&body.rev);
+    drop(sessions);
+    let task = session
+        .lock()
+        .unwrap_or_else(|err| err.into_inner())
+        .remote_task
+        .take();
+    if let Some(task) = task {
+        let hub = Arc::clone(&cfg.executors);
+        tokio::spawn(async move {
+            hub.cancel(task).await;
+        });
+    }
     Ok(create_response(
         true,
         &tr(ctx.locale.as_str(), "response.ok"),

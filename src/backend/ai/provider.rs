@@ -5,7 +5,7 @@
 use async_trait::async_trait;
 use image::{DynamicImage, ImageFormat};
 use serde::{Deserialize, Serialize};
-use serde_json::Value;
+use serde_json::{Value, json};
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -1074,4 +1074,292 @@ mod tests {
         assert!(remote.refresh_capabilities().await.is_err());
         handle.abort();
     }
+}
+
+// ── Remote executor provider ────────────────────────────────────────────────
+
+/// Uses the trusted AI-capable `lumeno-runner` pool while keeping the ordinary
+/// `AiInferenceProvider` contract. The central AI index pipeline, file store,
+/// duplicate detection, and API all stay untouched.
+pub struct ExecutorAiProvider {
+    hub: std::sync::Arc<crate::executor::hub::ExecutorHub>,
+    fallback: Arc<dyn AiInferenceProvider>,
+    scratch: std::path::PathBuf,
+    capabilities: AiCapabilities,
+    revision: Option<String>,
+}
+
+impl ExecutorAiProvider {
+    pub fn new(
+        hub: std::sync::Arc<crate::executor::hub::ExecutorHub>,
+        fallback: Arc<dyn AiInferenceProvider>,
+        revision: Option<String>,
+    ) -> Self {
+        Self {
+            scratch: hub.scratch_dir(),
+            hub,
+            fallback,
+            capabilities: AiCapabilities {
+                image_search: true,
+                text_search: true,
+                duplicates: true,
+                faces: true,
+                max_batch_size: Some(1),
+                image_embedding_dimension: None,
+                face_embedding_dimension: None,
+            },
+            revision,
+        }
+    }
+
+    async fn scratch_file(&self, suffix: &str) -> Result<std::path::PathBuf, String> {
+        tokio::fs::create_dir_all(&self.scratch)
+            .await
+            .map_err(|error| format!("create executor scratch: {error}"))?;
+        Ok(self
+            .scratch
+            .join(format!("ai-{}.{}", uuid::Uuid::new_v4(), suffix)))
+    }
+
+    async fn submit(
+        &self,
+        task_type: &str,
+        payload: Value,
+        input: std::path::PathBuf,
+    ) -> Result<Value, String> {
+        let bytes = self
+            .hub
+            .submit(
+                crate::executor::protocol::RunnerKind::Ai,
+                task_type.to_string(),
+                payload,
+                input.clone(),
+            )
+            .await;
+        let _ = tokio::fs::remove_file(&input).await;
+        let bytes = bytes?;
+        serde_json::from_slice(&bytes).map_err(|error| format!("decode runner result: {error}"))
+    }
+
+    async fn images(
+        &self,
+        images: &[DynamicImage],
+    ) -> Result<Vec<Result<Vec<f32>, AiItemError>>, String> {
+        let mut out = Vec::with_capacity(images.len());
+        for image in images {
+            let path = self.scratch_file("png").await?;
+            image
+                .to_rgba8()
+                .save_with_format(&path, image::ImageFormat::Png)
+                .map_err(|error| format!("encode AI runner input: {error}"))?;
+            let value = self.submit("ai.embed_images", json!({}), path).await?;
+            out.push(parse_embedding_result(&value)?);
+        }
+        Ok(out)
+    }
+
+    async fn faces(
+        &self,
+        images: &[DynamicImage],
+    ) -> Result<Vec<Result<Vec<DetectedFace>, AiItemError>>, String> {
+        let mut out = Vec::with_capacity(images.len());
+        for image in images {
+            let path = self.scratch_file("png").await?;
+            image
+                .to_rgba8()
+                .save_with_format(&path, image::ImageFormat::Png)
+                .map_err(|error| format!("encode AI runner input: {error}"))?;
+            let value = self.submit("ai.detect_faces", json!({}), path).await?;
+            out.push(parse_face_result(&value)?);
+        }
+        Ok(out)
+    }
+}
+
+#[async_trait]
+impl AiInferenceProvider for ExecutorAiProvider {
+    fn kind(&self) -> AiProviderKind {
+        AiProviderKind::Remote
+    }
+
+    fn capabilities(&self) -> &AiCapabilities {
+        &self.capabilities
+    }
+
+    fn model_revision(&self) -> Option<String> {
+        self.revision.clone()
+    }
+
+    async fn health(&self) -> AiProviderHealth {
+        let healthy = self
+            .hub
+            .has_online(crate::executor::protocol::RunnerKind::Ai)
+            .await;
+        AiProviderHealth {
+            kind: "executor".to_string(),
+            backend: "lumeno-runner".to_string(),
+            healthy,
+            model_root: self.scratch.display().to_string(),
+            model_manifest_present: true,
+            revision: self.revision.clone(),
+            reason: (!healthy).then(|| "no trusted AI runner online".to_string()),
+        }
+    }
+
+    async fn embed_images(
+        &self,
+        images: &[DynamicImage],
+    ) -> Result<Vec<Result<Vec<f32>, AiItemError>>, String> {
+        self.images(images).await
+    }
+
+    async fn embed_texts(
+        &self,
+        texts: &[String],
+    ) -> Result<Vec<Result<Vec<f32>, AiItemError>>, String> {
+        let path = self.scratch_file("txt").await?;
+        tokio::fs::write(&path, [])
+            .await
+            .map_err(|error| format!("create AI runner input: {error}"))?;
+        match self
+            .submit("ai.embed_texts", json!({ "texts": texts }), path)
+            .await
+        {
+            Ok(value) => Ok(parse_embedding_items(&value)),
+            Err(error) => {
+                eprintln!("AI runner failed, falling back locally: {error}");
+                self.fallback.embed_texts(texts).await
+            }
+        }
+    }
+
+    async fn detect_and_embed_faces(
+        &self,
+        images: &[DynamicImage],
+    ) -> Result<Vec<Result<Vec<DetectedFace>, AiItemError>>, String> {
+        self.faces(images).await
+    }
+}
+
+fn parse_embedding_result(value: &Value) -> Result<Result<Vec<f32>, AiItemError>, String> {
+    let Some(item) = value
+        .get("items")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+    else {
+        return Err("AI runner returned no item".to_string());
+    };
+    Ok(parse_embedding_item(item))
+}
+
+fn parse_embedding_items(value: &Value) -> Vec<Result<Vec<f32>, AiItemError>> {
+    value
+        .get("items")
+        .and_then(Value::as_array)
+        .map(|items| items.iter().map(parse_embedding_item).collect())
+        .unwrap_or_default()
+}
+
+fn parse_embedding_item(item: &Value) -> Result<Vec<f32>, AiItemError> {
+    if let Some(error) = item.get("error") {
+        return Err(AiItemError {
+            code: error
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("runner_error")
+                .to_string(),
+            message: error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("AI runner failed")
+                .to_string(),
+        });
+    }
+    item.get("embedding")
+        .and_then(Value::as_array)
+        .map(|values| {
+            values
+                .iter()
+                .filter_map(Value::as_f64)
+                .map(|value| value as f32)
+                .collect()
+        })
+        .ok_or_else(|| AiItemError {
+            code: "runner_invalid".to_string(),
+            message: "AI runner returned no embedding".to_string(),
+        })
+}
+
+fn parse_face_result(value: &Value) -> Result<Result<Vec<DetectedFace>, AiItemError>, String> {
+    let Some(item) = value
+        .get("items")
+        .and_then(Value::as_array)
+        .and_then(|items| items.first())
+    else {
+        return Err("AI runner returned no item".to_string());
+    };
+    if let Some(error) = item.get("error") {
+        return Ok(Err(AiItemError {
+            code: error
+                .get("code")
+                .and_then(Value::as_str)
+                .unwrap_or("runner_error")
+                .to_string(),
+            message: error
+                .get("message")
+                .and_then(Value::as_str)
+                .unwrap_or("AI runner failed")
+                .to_string(),
+        }));
+    }
+    let faces = item
+        .get("faces")
+        .and_then(Value::as_array)
+        .map(|faces| {
+            faces
+                .iter()
+                .filter_map(|face| {
+                    let box_xywh = parse_f32_array4(face.get("box_xywh")?)?;
+                    let landmarks = parse_landmarks(face.get("landmarks")?)?;
+                    Some(DetectedFace {
+                        box_xywh,
+                        landmarks,
+                        detection_score: face.get("detection_score")?.as_f64()? as f32,
+                        quality_score: face.get("quality_score")?.as_f64()? as f32,
+                        embedding: face
+                            .get("embedding")?
+                            .as_array()?
+                            .iter()
+                            .filter_map(Value::as_f64)
+                            .map(|v| v as f32)
+                            .collect(),
+                    })
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    Ok(Ok(faces))
+}
+
+fn parse_f32_array4(value: &Value) -> Option<[f32; 4]> {
+    let values = value.as_array()?;
+    Some([
+        values.first()?.as_f64()? as f32,
+        values.get(1)?.as_f64()? as f32,
+        values.get(2)?.as_f64()? as f32,
+        values.get(3)?.as_f64()? as f32,
+    ])
+}
+
+fn parse_landmarks(value: &Value) -> Option<[[f32; 2]; 5]> {
+    let points = value.as_array()?;
+    let mut out = [[0.0; 2]; 5];
+    for (index, point) in points.iter().take(5).enumerate() {
+        let pair = point.as_array()?;
+        out[index] = [
+            pair.first()?.as_f64()? as f32,
+            pair.get(1)?.as_f64()? as f32,
+        ];
+    }
+    Some(out)
 }

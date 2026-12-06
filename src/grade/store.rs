@@ -143,6 +143,31 @@ pub fn ensure_grade_lut(root: &Path, id: &str) -> Result<(), GradeError> {
     Ok(())
 }
 
+/// Read a LUT blob for transfer to a trusted renderer. The id is a content
+/// hash, never a user-supplied path.
+pub fn read_grade_lut(root: &Path, id: &str) -> Result<Vec<u8>, GradeError> {
+    let Some(hash) = id.strip_prefix("lut:") else {
+        return Err(GradeError::Rejected("bad-id"));
+    };
+    if !is_content_hash(hash) {
+        return Err(GradeError::Rejected("bad-id"));
+    }
+    fs::read(blob_file(root, ResourceKind::Lut, hash)?).map_err(|_| GradeError::Rejected("missing"))
+}
+
+/// Install a LUT received from the host into this process' render cache.
+pub fn install_grade_lut(id: &str, bytes: &[u8]) -> Result<(), GradeError> {
+    let Some(hash) = id.strip_prefix("lut:") else {
+        return Err(GradeError::Rejected("bad-id"));
+    };
+    if !is_content_hash(hash) || content_hash(bytes) != hash {
+        return Err(GradeError::Rejected("bad-id"));
+    }
+    let parsed = parse_cube(bytes)?;
+    remember_lut(id, std::sync::Arc::new(parsed));
+    Ok(())
+}
+
 pub fn user_root_from_photo(photo: &Path) -> Option<PathBuf> {
     let mut cursor = photo.parent()?;
     loop {

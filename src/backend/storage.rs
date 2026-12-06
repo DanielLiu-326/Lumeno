@@ -1786,9 +1786,13 @@ impl Task for StorageCleanupTask {
                 }
                 Ok(false) => {
                     failures += 1;
+                    self.base.add_processed_count(1);
+                    self.base.add_processed_cost(target.bytes);
                 }
                 Err(error) => {
                     failures += 1;
+                    self.base.add_processed_count(1);
+                    self.base.add_processed_cost(target.bytes);
                     eprintln!("storage cleanup failed for a cache file: {error}");
                 }
             }

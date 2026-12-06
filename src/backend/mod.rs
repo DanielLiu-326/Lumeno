@@ -5,6 +5,7 @@ pub mod auth;
 pub mod cache_areas;
 pub mod common;
 pub mod constants;
+pub mod executor_api;
 pub mod files;
 pub mod grade_api;
 pub mod grade_resources;

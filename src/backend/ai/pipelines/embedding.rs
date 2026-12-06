@@ -132,12 +132,7 @@ pub(crate) async fn run(
             async move {
                 if let Ok(ref vector) = result {
                     if !meta.cache_id.is_empty() {
-                        let revision = meta.provider_revision.as_deref().unwrap_or("unknown");
-                        let key = embedding_cache_key(
-                            &meta.stable_key,
-                            &meta.content_signature,
-                            revision,
-                        );
+                        let key = embedding_cache_key(&meta.stable_key, &meta.content_signature);
                         let mut file = EmbeddingCacheFile::from_vector(
                             &meta.stable_key,
                             &meta.album_relative,
@@ -189,8 +184,7 @@ pub(crate) async fn run(
         else {
             continue;
         };
-        let revision = photo.provider_revision.as_deref().unwrap_or("unknown");
-        let key = embedding_cache_key(&photo.stable_key, &photo.content_signature, revision);
+        let key = embedding_cache_key(&photo.stable_key, &photo.content_signature);
         let cache = AlbumAiCache::new(&ai_root, photo.owner.as_str(), photo.cache_id.as_str());
         if cache.read_embedding_async(&key).await.is_some() {
             continue;

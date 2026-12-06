@@ -1747,7 +1747,89 @@ pub async fn api_albums_export(
     };
 
     let bytes = if apply_grade {
-        render_grade_export(&cfg.darktable_limiter, &source, out_ext, quality, max_width).await?
+        let saved = crate::backend::grade_api::read_grade_sidecar(&source);
+        let lut_resources =
+            crate::backend::grade_api::grade_lut_resources(&source, saved.as_ref()).ok();
+        let (luts, task_resources) = lut_resources
+            .map(|resources| (resources.payload, resources.task))
+            .unwrap_or_else(|| {
+                eprintln!("[executor] cannot collect LUT for grade export");
+                (Vec::new(), None)
+            });
+        let local_priority = cfg
+            .executors
+            .local_priority(crate::executor::protocol::RunnerKind::Grade)
+            .await;
+        let remote_priority = cfg
+            .executors
+            .best_remote_priority(crate::executor::protocol::RunnerKind::Grade)
+            .await;
+        let offload = remote_priority.is_some_and(|priority| priority > local_priority);
+        eprintln!(
+            "[executor] grade export checks source={} local_priority={} remote_priority={:?} offload={}",
+            source
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or("photo"),
+            local_priority,
+            remote_priority,
+            offload
+        );
+        if offload {
+            let payload = serde_json::json!({
+                "format": out_ext,
+                "quality": quality,
+                "max_width": max_width,
+                "document": saved.clone(),
+                "luts": luts,
+            });
+            eprintln!(
+                "[executor] submitting grade.render source={} output={} quality={}",
+                source
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .unwrap_or("photo"),
+                out_ext,
+                quality
+            );
+            match cfg
+                .executors
+                .submit_with_resources(
+                    crate::executor::protocol::RunnerKind::Grade,
+                    "grade.render".to_string(),
+                    payload,
+                    Some(source.clone()),
+                    task_resources,
+                )
+                .await
+            {
+                Ok(bytes) => {
+                    eprintln!(
+                        "[executor] grade.render completed source={} bytes={}",
+                        source
+                            .file_name()
+                            .and_then(|name| name.to_str())
+                            .unwrap_or("photo"),
+                        bytes.len()
+                    );
+                    bytes
+                }
+                Err(error) => {
+                    eprintln!("[executor] grade.runner failed, falling back locally: {error}");
+                    render_grade_export(
+                        &cfg.darktable_limiter,
+                        &source,
+                        out_ext,
+                        quality,
+                        max_width,
+                    )
+                    .await?
+                }
+            }
+        } else {
+            render_grade_export(&cfg.darktable_limiter, &source, out_ext, quality, max_width)
+                .await?
+        }
     } else {
         // Unique temp output path
         let export_id = uuid::Uuid::new_v4().to_string();

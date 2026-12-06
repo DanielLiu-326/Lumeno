@@ -203,20 +203,101 @@ impl ZipPlan {
                     ));
                     let limiter = ticket.limiter.clone();
                     let rendered = if apply_grade {
-                        match render_grade_export(
-                            &limiter,
-                            &source_path,
-                            &out_ext,
-                            quality,
-                            max_width,
-                        )
-                        .await
-                        {
-                            Ok(bytes) => tokio::fs::write(&temp_path, bytes)
+                        let local_priority = ticket
+                            .executors
+                            .local_priority(crate::executor::protocol::RunnerKind::Grade)
+                            .await;
+                        let remote_priority = ticket
+                            .executors
+                            .best_remote_priority(crate::executor::protocol::RunnerKind::Grade)
+                            .await;
+                        let offload =
+                            remote_priority.is_some_and(|priority| priority > local_priority);
+                        eprintln!(
+                            "[executor] batch grade export source={} local_priority={} remote_priority={:?} offload={}",
+                            source_path
+                                .file_name()
+                                .and_then(|name| name.to_str())
+                                .unwrap_or("photo"),
+                            local_priority,
+                            remote_priority,
+                            offload
+                        );
+                        let remote = if offload {
+                            let document =
+                                crate::backend::grade_api::read_grade_sidecar(&source_path);
+                            let lut_resources = crate::backend::grade_api::grade_lut_resources(
+                                &source_path,
+                                document.as_ref(),
+                            )
+                            .ok();
+                            let (luts, task_resources) = lut_resources
+                                .map(|resources| (resources.payload, resources.task))
+                                .unwrap_or_else(|| {
+                                    eprintln!(
+                                        "[executor] cannot collect batch LUT for grade export"
+                                    );
+                                    (Vec::new(), None)
+                                });
+                            let payload = serde_json::json!({
+                                "format": out_ext,
+                                "quality": quality,
+                                "max_width": max_width,
+                                "document": document,
+                                "luts": luts,
+                            });
+                            eprintln!(
+                                "[executor] submitting batch grade.render source={} output={}",
+                                source_path
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                    .unwrap_or("photo"),
+                                out_ext
+                            );
+                            Some(
+                                ticket
+                                    .executors
+                                    .submit_with_resources(
+                                        crate::executor::protocol::RunnerKind::Grade,
+                                        "grade.render".to_string(),
+                                        payload,
+                                        Some(source_path.clone()),
+                                        task_resources,
+                                    )
+                                    .await,
+                            )
+                        } else {
+                            None
+                        };
+                        let bytes = match remote {
+                            Some(Ok(bytes)) => bytes,
+                            Some(Err(error)) => {
+                                eprintln!(
+                                    "[executor] batch grade.runner failed, falling back locally: {error}"
+                                );
+                                render_grade_export(
+                                    &limiter,
+                                    &source_path,
+                                    &out_ext,
+                                    quality,
+                                    max_width,
+                                )
                                 .await
-                                .map_err(|err| io::Error::other(err.to_string())),
-                            Err(err) => Err(io::Error::other(err.to_string())),
-                        }
+                                .map_err(|err| io::Error::other(err.to_string()))?
+                            }
+                            None => render_grade_export(
+                                &limiter,
+                                &source_path,
+                                &out_ext,
+                                quality,
+                                max_width,
+                            )
+                            .await
+                            .map_err(|err| io::Error::other(err.to_string()))?,
+                        };
+                        tokio::fs::write(&temp_path, bytes)
+                            .await
+                            .map_err(|err| io::Error::other(err.to_string()))
                     } else {
                         let _permit = limiter.acquire().await;
                         darktable_export(
@@ -1023,6 +1104,7 @@ struct ExportTicket {
     apply_xmp: bool,
     apply_grade: bool,
     limiter: Arc<ConcurrencyLimiter>,
+    executors: Arc<crate::executor::hub::ExecutorHub>,
     expires: Instant,
 }
 
@@ -1121,6 +1203,7 @@ pub async fn api_albums_export_batch(
                 apply_xmp,
                 apply_grade,
                 limiter: cfg.darktable_limiter.clone(),
+                executors: Arc::clone(&cfg.executors),
                 expires: Instant::now() + TICKET_TTL,
             },
         );
@@ -1452,6 +1535,7 @@ mod tests {
             apply_xmp: false,
             apply_grade: false,
             limiter,
+            executors: crate::executor::hub::ExecutorHub::new(&dir),
             expires: Instant::now() + TICKET_TTL,
         };
         let mut stream = Box::pin(zip_body(ZipPlan::Export {

@@ -146,6 +146,41 @@ BOOTSTRAP_ADMIN_PASSWORD=replace-with-a-strong-password
 docker run --rm lumeno:local sh -c 'ldconfig -p | grep libheif'
 ```
 
+
+### 远程执行器
+
+仓库构建一个可选的 runner，同时包含调色和 AI 能力：
+
+```bash
+cargo +nightly build --release --bin lumeno-runner
+```
+
+默认同时启动调色和 AI，并分别为两个能力打印配对请求、四位配对码和指纹：
+
+```bash
+./target/release/lumeno-runner \
+  --server https://photos.example.com \
+  --state-dir ~/.lumeno/runner \
+  --models ~/.lumeno/ai-models
+```
+
+用 `--features grade` 或 `--features ai` 只启动一个能力。状态按能力分目录保存：
+
+```text
+~/.lumeno/runner/grade/
+~/.lumeno/runner/ai/
+```
+
+主程序界面仍然按 grade / AI 能力分开显示。
+
+`--models` 是可写缓存目录。管理员信任 runner 后，runner 会从主程序下载
+`manifest.json` 和清单里的模型文件，逐个校验 SHA-256，然后重新加载 provider。
+主程序自身仍需要 `dist/models/`；校验失败的文件不会替换旧文件。
+
+“执行器”设置页会根据当前站点地址生成 runner 启动命令并提供复制按钮。在下方确认指纹和配对码后点“信任”。信任后拖动本地执行器和远程 runner 排列派发顺序；同类型任务优先派给最上面的在线 runner，高优先级 runner 离线后自动落到下一个。
+
+runner 只发起出站 HTTP 轮询，不需要开放入站端口。大输入通过 `GET /api/executors/tasks/{id}/input` 流式下载，结果通过 `POST /api/executors/tasks/{id}/result` 上传；调色和 AI 都复用现有管线/Provider，runner 只负责执行，不维护第二套算法实现。手动调色时 runner 会缓存一次原片，后续节点预览和全尺寸预览都在 runner 上执行，失败回退本地。LUT 由主程序收集，任务里只传内容哈希 id；runner 没有这份 cube 时通过任务级鉴权资源接口主动拉取并缓存。HDR 预览和导出在 runner 的 libheif 带 AV1 编码器时使用 AVIF；否则回退本地。AI 索引仍然增量执行：只有内容签名变化或向量缓存文件缺失的照片才会下发给 runner。模型 revision 只用于模型本体同步和诊断，不再使已保存向量失效；显式 rebuild 才会处理完整集合。生产环境应使用 HTTPS；runner 的 token 保存在 `--state-dir` 下，权限为 `0600`。
+
 ## 安装
 
 ### 系统依赖

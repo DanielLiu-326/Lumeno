@@ -3,7 +3,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
 
 use image::{DynamicImage, ImageBuffer, Rgb};
@@ -75,25 +74,7 @@ pub struct Rgba {
     pub pixels: Vec<u8>,
 }
 
-pub struct CancelFlag {
-    flag: AtomicBool,
-}
-
-impl CancelFlag {
-    pub fn new() -> Self {
-        Self {
-            flag: AtomicBool::new(false),
-        }
-    }
-
-    pub fn cancel(&self) {
-        self.flag.store(true, Ordering::Relaxed);
-    }
-
-    pub fn is_cancelled(&self) -> bool {
-        self.flag.load(Ordering::Relaxed)
-    }
-}
+pub use crate::cancel::CancelFlag;
 
 pub enum ExecTarget {
     Preview { max_edge: u32 },

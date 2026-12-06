@@ -365,6 +365,12 @@ impl Task for TaskGroup {
             self.base
                 .set_phase(index + 1, self.steps.len(), step.label(&self.locale))
                 .await;
+            // Each workflow phase owns its counters. Without this reset the
+            // finished upload byte count makes every later phase look 100%.
+            self.base.set_total_count(0);
+            self.base.set_processed_count(0);
+            self.base.set_total_cost(0);
+            self.base.set_processed_cost(0);
             let ctx = TaskContext {
                 cfg: &self.cfg,
                 base: &self.base,

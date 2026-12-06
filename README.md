@@ -145,6 +145,42 @@ Add `--build-arg INSTALL_DARKTABLE=true` if you need `darktable-cli`. Verify HDR
 docker run --rm lumeno:local sh -c 'ldconfig -p | grep libheif'
 ```
 
+
+### Remote executors
+
+The repository builds one optional runner binary with both grade and AI capabilities:
+
+```bash
+cargo +nightly build --release --bin lumeno-runner
+```
+
+By default it starts both capabilities and prints one pairing request per capability, each with its own four-digit code and fingerprint:
+
+```bash
+./target/release/lumeno-runner \
+  --server https://photos.example.com \
+  --state-dir ~/.lumeno/runner \
+  --models ~/.lumeno/ai-models
+```
+
+Use `--features grade` or `--features ai` to start only one capability. State is kept in per-capability subdirectories:
+
+```text
+~/.lumeno/runner/grade/
+~/.lumeno/runner/ai/
+```
+
+The master UI still groups them separately by capability.
+
+`--models` is a writable cache directory. After the administrator trusts the
+runner, it downloads `manifest.json` and the listed model files from the host,
+verifies their SHA-256 checksums, and reloads the provider. The host still needs
+its own `dist/models/`; checksum mismatches abort that file and keep the old one.
+
+The Executors settings page builds the runner command from the current site URL and offers a copy button. In Settings → Executors, verify the fingerprint and pairing code and click Trust. After that, drag the local executor and remote runners into dispatch order; the topmost online runner wins. Tasks go to the highest-priority online runner of the matching kind; when it goes offline, the next one takes over.
+
+Runners only make outbound HTTP polls and need no inbound port. Large inputs stream from `GET /api/executors/tasks/{id}/input`; results are uploaded to `POST /api/executors/tasks/{id}/result`. Grade and AI handlers call the existing pipeline/provider rather than maintaining a second implementation. Manual grading caches the source once on the runner, then dispatches node previews and full-size previews there while keeping local fallback. LUT cubes are collected by the host, and the task payload carries only their content-hash ids. A runner that does not have one pulls it through the task-scoped authenticated resource endpoint and caches it. HDR previews and exports use AVIF on the runner when libheif has an AV1 encoder; otherwise they fall back locally. AI indexing remains incremental: only photos whose content signature changed, or whose vector cache file is missing, are sent to the runner. Model revisions are kept for model-body synchronization and diagnostics, but do not invalidate saved vectors. Rebuild requests intentionally process the full set. Use HTTPS in production; the runner token is stored under `--state-dir` with `0600` permissions.
+
 ## Installation
 
 ### System dependencies

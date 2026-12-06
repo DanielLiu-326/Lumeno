@@ -25,10 +25,12 @@ pub use album_faces_api::{
 pub use api::{
     api_ai_duplicates, api_ai_index, api_ai_search_similar, api_ai_search_text, api_ai_status,
 };
+pub use faces::DetectedFace;
 pub(crate) use faces_config::collect_person_photo_paths_from_config_async;
 pub use provider::{
-    AiInferenceProvider, AiProviderHealth, AiProviderKind, build_provider_from_settings,
-    validate_ai_settings_update, validate_remote_url,
+    AiCapabilities, AiInferenceProvider, AiItemError, AiProviderHealth, AiProviderKind,
+    LocalBurnProvider, build_provider_from_settings, validate_ai_settings_update,
+    validate_remote_url,
 };
 pub use store::FileAiIndexStore;
 pub use tasks::queue_owner_ai_index;
@@ -53,15 +55,21 @@ use super::album::helpers::load_existing_album_index;
 use super::album::types::ColorLabel;
 use super::common::AppState;
 use super::settings::{SettingsChange, SettingsManager};
+use provider::ExecutorAiProvider;
 
 pub struct AiService {
     provider: RwLock<Arc<dyn AiInferenceProvider>>,
     store: Arc<FileAiIndexStore>,
     models_root: PathBuf,
+    executors: Arc<crate::executor::hub::ExecutorHub>,
 }
 
 impl AiService {
-    pub async fn new(settings_manager: &Arc<SettingsManager>, data_path: &Path) -> Arc<Self> {
+    pub async fn new(
+        settings_manager: &Arc<SettingsManager>,
+        data_path: &Path,
+        executors: Arc<crate::executor::hub::ExecutorHub>,
+    ) -> Arc<Self> {
         let store = Arc::new(FileAiIndexStore::new(
             crate::backend::cache_areas::area("ai")
                 .expect("registered cache area")
@@ -77,6 +85,7 @@ impl AiService {
             provider: RwLock::new(provider),
             store,
             models_root,
+            executors,
         });
 
         let weak = Arc::downgrade(&service);
@@ -113,8 +122,29 @@ impl AiService {
         &self.store
     }
 
+    pub fn models_root(&self) -> &Path {
+        &self.models_root
+    }
+
     pub async fn provider(&self) -> Arc<dyn AiInferenceProvider> {
-        self.provider.read().await.clone()
+        let base = self.provider.read().await.clone();
+        if base.kind() == AiProviderKind::Local
+            && self
+                .executors
+                .should_offload(crate::executor::protocol::RunnerKind::Ai)
+                .await
+        {
+            let revision = self
+                .executors
+                .best_model_revision(crate::executor::protocol::RunnerKind::Ai)
+                .await;
+            return Arc::new(ExecutorAiProvider::new(
+                Arc::clone(&self.executors),
+                Arc::clone(&base),
+                revision,
+            ));
+        }
+        base
     }
 
     pub async fn reload_provider_from_settings(&self, settings: &Value) -> Result<(), String> {

@@ -16,7 +16,7 @@ use crate::backend::tasks::{TaskBase, format_subtask, task_file_name, wait_while
 use super::super::album_cache::{
     AlbumAiCache, FaceCacheEntry, FaceIndexEntry, FacePhotoCacheFile,
     build_clusters_cache_with_matches_params, decode_f32_vector_b64, encode_f32_vector_b64,
-    face_id, face_photo_cache_key, hints_from_clusters,
+    face_id, face_photo_cache_key, hints_from_clusters, legacy_face_photo_cache_key,
 };
 use super::super::faces::FACE_DETECTOR_REVISION;
 use super::super::models::{AiFaceRecord, AiIndexedPhotoRecord, AiItemState, LoadedOwnerIndex};
@@ -104,7 +104,27 @@ pub(crate) async fn run(
         }
 
         let cache = AlbumAiCache::new(&ai_root, photo.owner.as_str(), photo.cache_id.as_str());
-        let key = face_photo_cache_key(&photo.stable_key, &photo.content_signature, &face_revision);
+        let key = face_photo_cache_key(&photo.stable_key, &photo.content_signature);
+        if !cache.has_face_photo_async(&key).await {
+            for legacy_key in [
+                legacy_face_photo_cache_key(
+                    &photo.stable_key,
+                    &photo.content_signature,
+                    &face_revision,
+                ),
+                legacy_face_photo_cache_key(&photo.stable_key, &photo.content_signature, "unknown"),
+                legacy_face_photo_cache_key(
+                    &photo.stable_key,
+                    &photo.content_signature,
+                    FACE_DETECTOR_REVISION,
+                ),
+            ] {
+                if let Some(file) = cache.read_face_photo_async(&legacy_key).await {
+                    let _ = cache.write_face_photo_async(&key, &file).await;
+                    break;
+                }
+            }
+        }
         if cache.has_face_photo_async(&key).await {
             if let Some(cached) = cache.read_face_photo_async(&key).await {
                 let album_dir = cfg
@@ -289,11 +309,8 @@ pub(crate) async fn run(
                                 meta.owner.as_str(),
                                 meta.cache_id.as_str(),
                             );
-                            let key = face_photo_cache_key(
-                                &meta.stable_key,
-                                &meta.content_signature,
-                                &face_revision_save,
-                            );
+                            let key =
+                                face_photo_cache_key(&meta.stable_key, &meta.content_signature);
                             let mut file = FacePhotoCacheFile::new(
                                 &source,
                                 &meta.stable_key,
@@ -574,7 +591,6 @@ async fn write_face_indexes(
             expected.insert(face_photo_cache_key(
                 &photo.stable_key,
                 &photo.content_signature,
-                face_revision,
             ));
         }
 

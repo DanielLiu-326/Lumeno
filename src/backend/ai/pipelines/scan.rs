@@ -6,9 +6,11 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::backend::ai::album_cache::{AlbumAiCache, embedding_cache_key, face_photo_cache_key};
+use crate::backend::ai::album_cache::{
+    AlbumAiCache, embedding_cache_key, face_photo_cache_key, legacy_embedding_cache_key,
+    legacy_face_photo_cache_key,
+};
 use crate::backend::ai::duplicate::{compute_duplicate_hash_pair, lookup_photo_phash_async};
-use crate::backend::ai::faces::FACE_DETECTOR_REVISION;
 use crate::backend::ai::models::{
     AiIndexedAlbumSummary, AiIndexedPhotoRecord, AiItemState, LoadedOwnerIndex,
     NormalizedAiIndexRequest,
@@ -361,7 +363,6 @@ impl ScanContext<'_> {
             let reusable_record = previous_record.filter(|record| {
                 !record.content_signature.is_empty()
                     && record.content_signature == content_signature
-                    && record.provider_revision == *self.provider_revision
             });
             let (width, height) = resolve_scan_dimensions(
                 self.cfg.data_path.as_path(),
@@ -413,17 +414,27 @@ impl ScanContext<'_> {
                 }
             };
             let reused_embedding = if self.image_requested && !target.cache_id.is_empty() {
-                let revision = self.provider_revision.as_deref().unwrap_or("unknown");
-                let key = embedding_cache_key(&stable_key, &content_signature, revision);
+                let key = embedding_cache_key(&stable_key, &content_signature);
                 let cache = AlbumAiCache::new(
                     self.cfg.ai_service.store().root(),
                     target.owner.as_str(),
                     target.cache_id.as_str(),
                 );
-                cache
-                    .read_embedding_async(&key)
-                    .await
-                    .and_then(|file| file.decode_vector().ok())
+                let mut cached = cache.read_embedding_async(&key).await;
+                if cached.is_none() {
+                    let revision = self.provider_revision.as_deref().unwrap_or("unknown");
+                    for legacy_key in [
+                        legacy_embedding_cache_key(&stable_key, &content_signature, revision),
+                        legacy_embedding_cache_key(&stable_key, &content_signature, "unknown"),
+                    ] {
+                        if let Some(file) = cache.read_embedding_async(&legacy_key).await {
+                            let _ = cache.write_embedding_async(&key, &file).await;
+                            cached = Some(file);
+                            break;
+                        }
+                    }
+                }
+                cached.and_then(|file| file.decode_vector().ok())
             } else {
                 None
             };
@@ -463,19 +474,31 @@ impl ScanContext<'_> {
             {
                 AiItemState::Skipped
             } else if !target.cache_id.is_empty() {
-                let face_key = face_photo_cache_key(
-                    &stable_key,
-                    &content_signature,
-                    self.provider_revision
-                        .as_deref()
-                        .unwrap_or(FACE_DETECTOR_REVISION),
-                );
+                let face_key = face_photo_cache_key(&stable_key, &content_signature);
                 let cache = AlbumAiCache::new(
                     self.cfg.ai_service.store().root(),
                     target.owner.as_str(),
                     target.cache_id.as_str(),
                 );
-                if cache.has_face_photo_async(&face_key).await {
+                let mut reusable = cache.has_face_photo_async(&face_key).await;
+                if !reusable {
+                    let revision = self.provider_revision.as_deref().unwrap_or("unknown");
+                    for legacy_key in [
+                        legacy_face_photo_cache_key(&stable_key, &content_signature, revision),
+                        legacy_face_photo_cache_key(&stable_key, &content_signature, "unknown"),
+                        legacy_face_photo_cache_key(
+                            &stable_key,
+                            &content_signature,
+                            crate::backend::ai::faces::FACE_DETECTOR_REVISION,
+                        ),
+                    ] {
+                        if cache.has_face_photo_async(&legacy_key).await {
+                            reusable = true;
+                            break;
+                        }
+                    }
+                }
+                if reusable {
                     AiItemState::Ready
                 } else {
                     AiItemState::Pending

@@ -50,7 +50,20 @@ pub fn content_cache_key(parts: &[&str]) -> String {
     base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(hasher.finalize())
 }
 
-pub fn embedding_cache_key(
+pub fn embedding_cache_key(stable_key: &str, content_signature: &str) -> String {
+    // Provider/model revisions deliberately do not key saved vectors. They are
+    // only used to synchronize the runner model body.
+    content_cache_key(&[stable_key, content_signature, "image-embedding-v1"])
+}
+
+pub fn face_photo_cache_key(stable_key: &str, content_signature: &str) -> String {
+    // Revisions are informational for saved face vectors, not cache validity.
+    content_cache_key(&[stable_key, content_signature, "face-embedding-v1"])
+}
+
+/// Old revision-keyed names are read-only migration fallbacks. New writes never
+/// use a model revision in the filename.
+pub fn legacy_embedding_cache_key(
     stable_key: &str,
     content_signature: &str,
     provider_revision: &str,
@@ -58,7 +71,7 @@ pub fn embedding_cache_key(
     content_cache_key(&[stable_key, content_signature, provider_revision])
 }
 
-pub fn face_photo_cache_key(
+pub fn legacy_face_photo_cache_key(
     stable_key: &str,
     content_signature: &str,
     detector_revision: &str,
@@ -1015,9 +1028,9 @@ mod tests {
 
     #[test]
     fn cache_key_stable() {
-        let a = embedding_cache_key("raw/a.jpg", "sig1", "rev1");
-        let b = embedding_cache_key("raw/a.jpg", "sig1", "rev1");
-        let c = embedding_cache_key("raw/a.jpg", "sig2", "rev1");
+        let a = embedding_cache_key("raw/a.jpg", "sig1");
+        let b = embedding_cache_key("raw/a.jpg", "sig1");
+        let c = embedding_cache_key("raw/a.jpg", "sig2");
         assert_eq!(a, b);
         assert_ne!(a, c);
     }
@@ -1033,7 +1046,7 @@ mod tests {
             Some("rev"),
             Some("sig"),
         );
-        let key = embedding_cache_key("raw/a.jpg", "sig", "rev");
+        let key = embedding_cache_key("raw/a.jpg", "sig");
         cache.write_embedding_async(&key, &file).await.unwrap();
         let loaded = cache.read_embedding_async(&key).await.unwrap();
         assert_eq!(loaded.decode_vector().unwrap(), vec![1.0, 0.0, 0.0]);
@@ -1069,7 +1082,7 @@ mod tests {
     async fn face_photo_and_clusters_roundtrip() {
         let dir = temp_dir();
         let cache = AlbumAiCache::new(&dir, "daniel", "raw");
-        let key = face_photo_cache_key("raw/a.jpg", "sig", "det");
+        let key = face_photo_cache_key("raw/a.jpg", "sig");
         let face = FaceCacheEntry {
             face_id: "f1".to_string(),
             box_xywh: [0.1, 0.2, 0.3, 0.4],

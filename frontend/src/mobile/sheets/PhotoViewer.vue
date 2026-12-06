@@ -1148,7 +1148,8 @@ function onPickAlbum(action) {
       }"
       :style="viewerDismissStyle"
     >
-      <header class="mobile-photo-chrome mobile-photo-top" :class="!chromeVisible || dismissing ? 'is-hidden' : ''">
+      <header class="mobile-photo-chrome mobile-photo-top"
+        :class="(!chromeVisible && !imageLoading) || dismissing ? 'is-hidden' : ''">
         <button type="button" class="mobile-icon-btn" @click="tryClose">
           <IconArrowLeft class="h-5 w-5" />
         </button>

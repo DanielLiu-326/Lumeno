@@ -18,6 +18,8 @@ const RESOURCES_DIR: &str = "./dist/resources";
 rust_i18n::i18n!("locales", fallback = "en");
 
 mod backend;
+mod cancel;
+mod executor;
 mod grade;
 
 use backend::ai::{
@@ -42,6 +44,13 @@ use backend::auth::{
 };
 use backend::common::{
     AppState, ConcurrencyLimiter, RateLimiter, security_headers, spawn_cache_gc,
+};
+use backend::executor_api::{
+    api_admin_executor_priorities, api_admin_executor_remove, api_admin_executor_trust,
+    api_admin_executors, api_executor_cancel, api_executor_fail, api_executor_heartbeat,
+    api_executor_hello, api_executor_model_file, api_executor_model_manifest, api_executor_pair,
+    api_executor_pair_status, api_executor_poll, api_executor_progress, api_executor_result,
+    api_executor_task_input, api_executor_task_lut,
 };
 use backend::files::{
     api_copy_files, api_delete_files, api_download_file, api_get_file_list, api_move_files,
@@ -100,6 +109,7 @@ fn prepare_data_directory(path: &std::path::Path) -> std::io::Result<PathBuf> {
         "sessions.json",
         "settings.json",
         "webdav_shares.json",
+        "executors.json",
     ] {
         let file = path.join(name);
         if file.exists() {
@@ -171,7 +181,9 @@ async fn main() {
     let darktable_limiter = ConcurrencyLimiter::for_darktable(&settings_manager).await;
     let ai_limiter = ConcurrencyLimiter::for_ai(&settings_manager).await;
     backend::common::ensure_data_cache_layout(&data_path);
-    let ai_service = backend::ai::AiService::new(&settings_manager, &data_path).await;
+    let executors = executor::hub::ExecutorHub::new(&data_path);
+    let ai_service =
+        backend::ai::AiService::new(&settings_manager, &data_path, Arc::clone(&executors)).await;
     let app_state = Arc::new(AppState {
         started_at: std::time::Instant::now(),
         data_path,
@@ -187,6 +199,7 @@ async fn main() {
         darktable_limiter,
         ai_limiter,
         ai_service,
+        executors,
     });
 
     if let Err(error) = backend::settings::purge_orphaned_album_shares(&app_state).await {
@@ -372,6 +385,47 @@ async fn main() {
             patch(api_album_faces_patch).delete(api_album_faces_delete),
         )
         .route("/api/ai/albums/{album}/face-crop", get(api_album_face_crop))
+        .route("/api/executors/pair", post(api_executor_pair))
+        .route(
+            "/api/executors/pair/{fingerprint}",
+            get(api_executor_pair_status),
+        )
+        .route("/api/executors/hello", post(api_executor_hello))
+        .route(
+            "/api/executors/models/manifest",
+            get(api_executor_model_manifest),
+        )
+        .route("/api/executors/models/{name}", get(api_executor_model_file))
+        .route("/api/executors/poll", post(api_executor_poll))
+        .route(
+            "/api/executors/heartbeat/{id}",
+            post(api_executor_heartbeat),
+        )
+        .route("/api/executors/progress/{id}", post(api_executor_progress))
+        .route(
+            "/api/executors/tasks/{id}/input",
+            get(api_executor_task_input),
+        )
+        .route("/api/executors/tasks/{id}/cancel", get(api_executor_cancel))
+        .route(
+            "/api/executors/tasks/{id}/resources/lut/{lut}",
+            get(api_executor_task_lut),
+        )
+        .route(
+            "/api/executors/tasks/{id}/result",
+            post(api_executor_result).layer(DefaultBodyLimit::max(1024 * 1024 * 1024)),
+        )
+        .route("/api/executors/tasks/{id}/fail", post(api_executor_fail))
+        .route("/api/admin/executors", get(api_admin_executors))
+        .route("/api/admin/executors/trust", post(api_admin_executor_trust))
+        .route(
+            "/api/admin/executors/remove",
+            post(api_admin_executor_remove),
+        )
+        .route(
+            "/api/admin/executors/priorities",
+            post(api_admin_executor_priorities),
+        )
         .route(
             "/api/settings",
             get(api_settings_get).post(api_settings_update),

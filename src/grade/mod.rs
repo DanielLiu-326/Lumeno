@@ -30,6 +30,6 @@ pub use output::{HdrTransfer, OutputProfile, output_profile_from_selection};
 pub use pipeline::{CompiledNode, InputPlan, NodeStatus, Pipeline, PipelineProblem};
 pub use profile::parse_camera_profile;
 pub use store::{
-    ResourceKind, delete_resource, ensure_grade_lut, import_lut, import_preset, list_resources,
-    rename_resource, user_root_from_photo,
+    ResourceKind, delete_resource, ensure_grade_lut, import_lut, import_preset, install_grade_lut,
+    list_resources, read_grade_lut, rename_resource, user_root_from_photo,
 };

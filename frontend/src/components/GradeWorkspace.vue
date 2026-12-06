@@ -330,6 +330,9 @@ function schedulePatch(node) {
   pendingPatches.set(node.id, node);
   patchSeq += 1;
   patchAbort?.abort();
+  previewAbort?.abort();
+  previewAbort = null;
+  previewSeq += 1;
   refineAbort?.abort();
   wantFull = false;
   window.clearTimeout(quietTimer);

@@ -58,7 +58,7 @@ COPY --from=frontend /src/dist/resources ./dist/resources
 
 # dist/models/onnx is intentionally absent in the image context. Local AI
 # remains fail-closed; the rest of the application does not need the models.
-RUN cargo build --release
+RUN cargo build --release --bin lumeno
 
 # ── runtime ─────────────────────────────────────────────────────────────────
 FROM ubuntu:${UBUNTU_VERSION} AS runtime

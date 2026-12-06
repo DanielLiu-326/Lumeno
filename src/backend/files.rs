@@ -208,10 +208,10 @@ impl Task for CopyFiles {
         *base.status.lock().await = TaskStatus::Pending;
         let mut collected = Vec::new();
         for (src, dst) in self.src.iter().zip(self.dst.iter()) {
-            let (c, b) = collect_files_to_copy(src.as_path(), dst.as_path(), &mut collected).await;
-            base.set_total_count(c);
-            base.set_total_cost(b);
+            let (_, b) = collect_files_to_copy(src.as_path(), dst.as_path(), &mut collected).await;
+            base.set_total_cost(base.total_cost.load(Ordering::Relaxed) + b);
         }
+        base.set_total_count(collected.len());
         *self.collected.lock().await = collected.clone();
 
         *base.status.lock().await = TaskStatus::Running;
@@ -254,6 +254,7 @@ impl Task for CopyFiles {
                 if let Err(_e) = tokio::fs::create_dir_all(dst).await {
                     self.failures.lock().await.push(src.clone());
                 }
+                base.add_processed_count(1);
             }
 
             if self.cancel.load(Ordering::Relaxed) {
@@ -672,6 +673,9 @@ impl Task for UploadFiles {
                 }
                 break;
             }
+            if skip_write {
+                self.base.add_processed_cost(file_meta.bytes);
+            }
 
             // Commit only after every byte arrived.
             if let Some(handle) = file.take() {
@@ -804,13 +808,12 @@ impl Task for DeleteFiles {
         base.set_status(TaskStatus::Pending).await;
 
         let mut collected = Vec::new();
-        let (mut total_count, mut total_bytes) = (0usize, 0u64);
+        let mut total_bytes = 0u64;
         for p in &self.paths {
-            let (c, b) = collect_files_to_delete(p.as_path(), &mut collected).await;
-            total_count += c;
+            let (_, b) = collect_files_to_delete(p.as_path(), &mut collected).await;
             total_bytes += b;
         }
-        base.set_total_count(total_count);
+        base.set_total_count(collected.len());
         base.set_total_cost(total_bytes);
         base.set_status(TaskStatus::Running).await;
 
@@ -835,7 +838,9 @@ impl Task for DeleteFiles {
                     base.add_processed_cost(size);
                 }
             } else if entry.is_dir() {
-                let _ = tokio::fs::remove_dir(&entry).await;
+                if tokio::fs::remove_dir(&entry).await.is_ok() {
+                    base.add_processed_count(1);
+                }
             }
         }
 
